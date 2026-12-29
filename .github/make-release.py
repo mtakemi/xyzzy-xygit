@@ -6,9 +6,10 @@
     python3 .github/make-release.py --tag v1 --repo OWNER/REPO [--previous 前の packages.l]
 
 リポジトリの packages.l のパッケージごとに、install-files に書いたファイルを入れた
-NAME-VERSION.zip を dist/ に作る。dist/packages.l は、packages.l に file、src、sha256 を
-加えたもの。zip は無圧縮で、日時は packages.l の time にする。ファイルの内容が同じなら、
-いつ作っても同じ zip (同じハッシュ) になる。
+NAME-VERSION.zip を dist/ に作る。zip の中では NAME/ のフォルダに入れるので、install-files
+には NAME/ を付けて書く (付けないものは、zip でもフォルダに入れない)。dist/packages.l は、
+packages.l に file、src、sha256 を加えたもの。zip は無圧縮で、日時は packages.l の time に
+する。ファイルの内容が同じなら、いつ作っても同じ zip (同じハッシュ) になる。
 """
 import argparse
 import datetime
@@ -68,6 +69,11 @@ def value(app, key):
     return app[key][0][0]
 
 
+def source(app, name):
+    """zip での名前 NAME に当たる、リポジトリのファイルを返す。"""
+    return ROOT / name.removeprefix(value(app, "name") + "/")
+
+
 def make_zip(app):
     date = (datetime.datetime(1900, 1, 1, tzinfo=datetime.timezone.utc)
             + datetime.timedelta(seconds=value(app, "time"))).astimezone(JST)
@@ -75,7 +81,7 @@ def make_zip(app):
     with zipfile.ZipFile(out, "w", zipfile.ZIP_STORED) as z:
         for pair in app["install-files"][0]:
             name = pair[0][0]
-            path = ROOT / name
+            path = source(app, name)
             if not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9._-]*(/[A-Za-z0-9_-][A-Za-z0-9._-]*)*", name) \
                     or not path.is_file() or path.is_symlink():
                 fail(f"install-files の {name} がないか、正しくありません")
@@ -87,7 +93,8 @@ def make_zip(app):
 
 def check_listed(apps):
     """install-files に書き忘れた .l がないことを確かめる。"""
-    listed = {pair[0][0] for app in apps for pair in app["install-files"][0]}
+    listed = {source(app, pair[0][0]).relative_to(ROOT).as_posix()
+              for app in apps for pair in app["install-files"][0]}
     for folder in sorted({(ROOT / name).parent for name in listed}):
         for path in sorted(folder.glob("*.l")):
             name = path.relative_to(ROOT).as_posix()

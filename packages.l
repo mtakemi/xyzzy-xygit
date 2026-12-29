@@ -3,6 +3,7 @@
 ; 公開するときは、"version" と "time" (universal-time) を上げる。time が増えると更新と判定される。
 ; "file"、"src"、"sha256" は CI が加えるので、書かない。手順は DEVELOPMENT.md。
 ; ファイルを増やしたら "install-files" と、コンパイルするものは ni-install.l にも加える。
+; "install-files" の xygit/ は zip の中のフォルダで、リポジトリでは直下のファイルを指す。
 ; インストール先の xyzzy-extensions は、前の版から更新できるように変えない。
 ("name" . "mtakemi/xyzzy-xygit")
 ("author" . "mtakemi")
@@ -22,9 +23,9 @@ https://github.com/mtakemi/xyzzy
 .xyzzy に (ni-autoload) を書いて、xyzzy を起動し直してください。
 M-x xygit-status で始めます。")
   ("install-files"
-   ("ni-autoload.l" . "site-lisp/ni-autoload/xyzzy-extensions/xygit.l")
-   ("ni-install.l" . "site-lisp/xygit/")
-   ("xygit.l" . "site-lisp/xygit/")
+   ("xygit/ni-autoload.l" . "site-lisp/ni-autoload/xyzzy-extensions/xygit.l")
+   ("xygit/ni-install.l" . "site-lisp/xygit/")
+   ("xygit/xygit.l" . "site-lisp/xygit/")
    ("LICENSE" . "site-lisp/xygit/")
-   ("README.md" . "site-lisp/xygit/"))
+   ("xygit/README.md" . "site-lisp/xygit/"))
   ("load-after-install" . "site-lisp/xygit/ni-install.l")))

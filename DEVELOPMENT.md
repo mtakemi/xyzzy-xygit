@@ -29,7 +29,7 @@ run-tests.bat
 4. [xyzzy-extensions](https://github.com/mtakemi/xyzzy-extensions) の一覧に、公開した版を載せます。利用者の NetInstaller に届くのは、この一覧を公開したときです。
 
 - 内容を変えたのに版を上げ忘れると、CI が失敗します（公開中の Release と比べます）。
-- ファイルを増やしたときは、`packages.l` の `install-files` に加えます。コンパイルするものは、`ni-install.l` にも加えます。
+- ファイルを増やしたときは、`packages.l` の `install-files` に、`xygit/` を付けて加えます（zip の中のフォルダの名前です。リポジトリでは直下に置きます）。コンパイルするものは、`ni-install.l` にも加えます。
 - 公開した Release のファイルは差し替えないでください。直すときは、版を上げて新しい Release を作ります。
 
 zip を作るところだけを手元で試すこともできます。`dist` にできます。
