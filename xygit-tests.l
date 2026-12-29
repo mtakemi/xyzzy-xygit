@@ -1341,6 +1341,127 @@ UTF-8
 	    (- (length (buffer-list)) count))))
   => (t t 0))
 
+;;; blame
+
+(defun xygit-tests--blame-view ()
+  "blame の画面の、見出しと、(コミットの件名 内容) のリスト。"
+  (list (substitute-string (getf ed::xygit-data :title) "[0-9a-f]\\{8\\}" "HASH")
+	(mapcar #'(lambda (l)
+		    (let ((hash (ed::xygit-origin-commit-hash (ed::xygit-blame-line-commit l))))
+		      (list (if (ed::xygit-uncommitted-p hash) :new
+			      (xygit-tests--git "log" "-1" "--format=%s" hash))
+			    (ed::xygit-decode (ed::xygit-blame-line-text l)))))
+		(getf ed::xygit-data :lines))
+	(ed::xygit-blame-line-number)))
+
+(deftest xygit-blame ()
+  "行ごとにコミットを出す。B で (名前を変える前にも) さかのぼり、q で 1 つずつ戻って、最後に
+元のバッファに戻る"
+  (with-xygit-tests-repo ()
+    (xygit-tests--commit "1" (list "a" (xygit-tests--numbers 1 20)))
+    (xygit-tests--git "mv" "a" "b")
+    (let ((text (concat "top\n" (xygit-tests--numbers 1 20 '(10 "new\n")))))
+      (xygit-tests--commit "2" (list "b" text))
+      (xygit-tests--write "b" (concat text "added\n")))
+    (find-file (xygit-tests--path "b"))
+    (goto-line 11)
+    (flet ((view ()
+	     (multiple-value-bind (title lines line) (values-list (xygit-tests--blame-view))
+	       (list title (length lines) line
+		     (mapcar #'(lambda (i) (nth i lines)) (list 0 1 (1- line) (1- (length lines))))))))
+      (let ((file (selected-buffer)))
+	(xygit-blame)
+	(let ((now (view)))
+	  (xygit-blame)
+	  (let ((before (view))
+		(end (xygit-tests--error #'xygit-blame)))
+	    (ed::xygit-quit)
+	    (let ((back (view)))
+	      (ed::xygit-quit)
+	      (list now before (and (string-match "これより前はありません" end) t)
+		    (equal now back) (eq file (selected-buffer)))))))))
+  => (("blame: b (作業ツリー)" 22 11 (("2" "top") ("1" "1") ("2" "new") (:new "added")))
+      ("blame: a (HASH の時点)" 20 10 (("1" "1") ("1" "2") ("1" "10") ("1" "20")))
+      t t t))
+
+(deftest xygit-blame-screen ()
+  "32 桁のあとに内容を出す。RET でコミットを開いて q で戻る。o で今のファイルのその行を開く"
+  (with-xygit-tests-repo ()
+    (xygit-tests--git "config" "user.name" "長い名前の利用者")
+    (xygit-tests--write "a" "日本語\r\n二\r\n" *encoding-sjis*)
+    (xygit-tests--git "add" "a")
+    (xygit-tests--git "commit" "-q" "-m" "件名")
+    (xygit-tests--write "a" "日本語\r\n二\r\nnew\r\n" *encoding-sjis*)
+    (find-file (xygit-tests--path "a"))
+    (xygit-blame)
+    (let ((view (xygit-tests--view)) (blame (selected-buffer)))
+      (goto-line 4)
+      (ed::xygit-visit)
+      (let ((commit (and (string-match "件名" (xygit-tests--view)) ed::xygit-view)))
+	(ed::xygit-quit)
+	(let ((back (eq blame (selected-buffer))))
+	  (goto-line 5)
+	  (let ((new (xygit-tests--error #'ed::xygit-visit)))
+	    (ed::xygit-visit-file)
+	    (list (and (string-match "^[0-9a-f]\\{8\\} [0-9]+-[0-9]+-[0-9]+ 長い名前の |日本語\n[0-9a-f]\\{8\\} [0-9]+-[0-9]+-[0-9]+ 長い名前の |二\n-------- +未コミット |new\n$" view) t)
+		  commit back (and (string-match "まだコミットしていない" new) t)
+		  (file-namestring (get-buffer-file-name)) (current-line-number)))))))
+  => (t :commit t t "a" 3))
+
+(deftest xygit-blame-from-views ()
+  "コミットの画面と過去の版からは、その時点の版を調べる。状態の画面からは作業ツリー"
+  (with-xygit-tests-repo ()
+    (xygit-tests--commit "1" '("a" "1\nold\n"))
+    (xygit-tests--commit "2" '("a" "1\nnew\n"))
+    (xygit-tests--commit "3" '("a" "1\nlast\n"))
+    (xygit-tests--write "a" "1\nlast\nnow\n")
+    (xygit-tests--write "untracked" "u\n")
+    (xygit-tests--open)
+    (let ((status (selected-buffer)))
+      (flet ((blame (string)
+	       (xygit-tests--goto string)
+	       (xygit-blame)
+	       (let ((v (xygit-tests--blame-view)))
+		 (list (first v) (mapcar #'first (second v)) (third v)))))
+	(let ((work (blame "変更 a")))
+	  (set-buffer status)
+	  (let ((untracked (xygit-tests--error #'(lambda () (blame "untracked")))))
+	    (ed::xygit-show-commit ed::xygit-repo "HEAD^")
+	    (let ((new (blame "+new")))
+	      (ed::xygit-quit)
+	      (let ((view ed::xygit-view) (old (blame "-old")))
+		(ed::xygit-quit)
+		(xygit-tests--goto "+new")
+		(ed::xygit-visit)
+		(xygit-blame)
+		(list work (and (string-match "追跡していない" untracked) t) new view old
+		      (first (xygit-tests--blame-view))))))))))
+  => (("blame: a (作業ツリー)" ("1" "3" :new) 1) t
+      ("blame: a (HASH の時点)" ("1" "2") 2) :commit
+      ("blame: a (HASH の時点)" ("1" "1") 2)
+      "blame: a (HASH の時点)"))
+
+(deftest xygit-blame-unsaved ()
+  "保存していなければ確認する。「いいえ」なら何もしない"
+  (with-xygit-tests-repo (:yes nil)
+    (xygit-tests--commit "1" '("a" "a\n"))
+    (find-file (xygit-tests--path "a"))
+    (insert "x")
+    (list (xygit-tests--error #'xygit-blame) (xygit-tests--read "a")))
+  => (:quit "a
+"))
+
+(deftest xygit-map-line-back ()
+  "差分から、変更する前の行番号を求める"
+  (flet ((back (headers &rest numbers)
+	   (mapcar #'(lambda (n) (ed::xygit-map-line-back headers n)) numbers)))
+    (list (back nil 5)
+	  (back '("@@ -0,0 +1,2 @@") 1 3)			; 先頭に 2 行加えた
+	  (back '("@@ -3,2 +2,0 @@") 2 3)			; 3、4 行目を消した
+	  (back '("@@ -2 +2,3 @@ f" "@@ -10,2 +12 @@") 1 2 4 5 12 13)
+	  (back '("@@ -4,0 +5,2 @@") 4 5 7)))			; 4 行目のあとに加えた
+  => ((5) (1 1) (2 5) (1 2 2 3 10 12) (4 4 5)))
+
 ;;; ログとコミットの表示
 
 (deftest xygit-log-and-commit-view ()

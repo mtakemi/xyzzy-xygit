@@ -33,7 +33,7 @@
 	  *xygit-faces* *xygit-save-buffers* *xygit-mode-map* *xygit-commit-mode-map*
 	  xygit-conflict-mode *xygit-conflict-mode-map* xygit-next-conflict xygit-previous-conflict
 	  xygit-keep-ours xygit-keep-theirs xygit-keep-both
-	  xygit-find-file-revision *xygit-blob-mode-map*))
+	  xygit-find-file-revision *xygit-blob-mode-map* xygit-blame))
 
 ;;; 設定
 
@@ -1288,6 +1288,7 @@ non-nil。選んだ範囲に変更がなければ nil を返す。"
 (defvar-local xygit-toggled nil)	; 既定と違う開閉にしたもののキー
 (defvar-local xygit-diffs nil)	; ((領域 . 差分のリスト) ...)
 (defvar-local xygit-loader nil)	; xygit-data を読み直す関数
+(defvar-local xygit-origin-buffer nil)	; q で戻るバッファ。nil なら状態の画面
 (defvar-local xygit-log-extend nil)	; ログに表示する数を増やす関数
 
 (defun xygit-insert (text &optional face)
@@ -1540,6 +1541,7 @@ non-nil。選んだ範囲に変更がなければ nil を返す。"
 	(case xygit-view
 	  (:status (xygit-render-status xygit-data))
 	  (:log (xygit-render-log xygit-data))
+	  (:blame (xygit-render-blame xygit-data))
 	  (t (xygit-render-commit xygit-data)))
       (setq buffer-read-only t)
       (set-buffer-modified-p nil))
@@ -1714,7 +1716,7 @@ non-nil。選んだ範囲に変更がなければ nil を返す。"
 	       (#\m xygit-merge-menu) (#\r xygit-rebase-menu) (#\z xygit-stash-menu)
 	       (#\t xygit-tag-menu) (#\X xygit-reset-menu)
 	       (#\A xygit-cherry-pick-menu) (#\V xygit-revert-menu)
-	       (#\w xygit-copy-hash)))
+	       (#\w xygit-copy-hash) (#\B xygit-blame)))
     (define-key *xygit-mode-map* (first x) (second x))))
 
 (defun xygit-mode ()
@@ -1758,6 +1760,7 @@ non-nil。選んだ範囲に変更がなければ nil を返す。"
 	    xygit-loader loader
 	    xygit-data data
 	    xygit-diffs nil
+	    xygit-origin-buffer nil
 	    xygit-toggled (or toggled (make-hash-table :test #'equal))))
     (unless keep
       (setq xygit-items nil))
@@ -1778,15 +1781,23 @@ non-nil。選んだ範囲に変更がなければ nil を返す。"
 (defun xygit-quit ()
   "画面を閉じる。"
   (interactive)
-  (if (eq xygit-view :status)
-      ;; bury-buffer は、バッファを渡すと、ウィンドウの表示を切り替えない
-      (let ((buffer (selected-buffer)))
-	(set-buffer (other-buffer buffer))
-	(bury-buffer buffer))
-    (let ((status (xygit-status-buffer xygit-repo)))
-      (delete-buffer (selected-buffer))
-      (when status
-	(set-buffer status)))))
+  (case xygit-view
+    (:status
+     ;; bury-buffer は、バッファを渡すと、ウィンドウの表示を切り替えない
+     (let ((buffer (selected-buffer)))
+       (set-buffer (other-buffer buffer))
+       (bury-buffer buffer)))
+    (:blame (xygit-quit-blame))
+    (t (xygit-quit-to-origin))))
+
+(defun xygit-quit-to-origin ()
+  "画面を消して、開く前のバッファか、状態の画面に戻る。"
+  (let ((back (if (and xygit-origin-buffer (not (deleted-buffer-p xygit-origin-buffer)))
+		  xygit-origin-buffer
+		(xygit-status-buffer xygit-repo))))
+    (delete-buffer (selected-buffer))
+    (when back
+      (set-buffer back))))
 
 ;;; 開いているファイル
 
@@ -1862,15 +1873,18 @@ non-nil。選んだ範囲に変更がなければ nil を返す。"
 	 (xygit-render))))))
 
 (defun xygit-goto-item (test backward)
-  (let ((starts (sort (delete-duplicates
-		       (mapcar #'xygit-item-start (remove-if-not test xygit-items)))
-		      #'<))
-	(point (progn (goto-bol) (point))))
-    (let ((to (if backward
-		  (car (last (remove-if-not #'(lambda (s) (< s point)) starts)))
-		(find-if #'(lambda (s) (> s point)) starts))))
-      (when to
-	(goto-char to)))))
+  "TEST に合う項目のうち、いちばん近い次 (BACKWARD なら前) の行のものへ移る。"
+  (let ((point (progn (goto-bol) (point)))
+	(to nil))
+    (dolist (item xygit-items)
+      (let ((start (xygit-item-start item)))
+	(when (and (if backward (< start point) (> start point))
+		   (or (null to)
+		       (if backward (> start to) (< start to)))
+		   (funcall test item))
+	  (setq to start))))
+    (when to
+      (goto-char to))))
 
 (defun xygit-next-item ()
   (interactive)
@@ -1913,7 +1927,11 @@ non-nil。選んだ範囲に変更がなければ nil を返す。"
 	 (repo xygit-repo)
 	 (revisions (getf xygit-data :revisions)))
     (case (xygit-item-type item)
-      (:commit (xygit-show-commit repo (xygit-item-value item)))
+      (:commit
+       (let ((origin (and (eq xygit-view :blame) (selected-buffer))))
+	 (xygit-show-commit repo (xygit-item-value item))
+	 (setq xygit-origin-buffer origin)))
+      (:uncommitted (plain-error "まだコミットしていない行です"))
       (:stash
        (let ((stash (xygit-item-value item)))
 	 (xygit-show repo :commit "xygit-commit"
@@ -1971,7 +1989,8 @@ non-nil。選んだ範囲に変更がなければ nil を返す。"
 (unless *xygit-blob-mode-map*
   (setq *xygit-blob-mode-map* (make-sparse-keymap))
   (define-key *xygit-blob-mode-map* #\q 'xygit-quit-blob)
-  (define-key *xygit-blob-mode-map* #\o 'xygit-visit-file))
+  (define-key *xygit-blob-mode-map* #\o 'xygit-visit-file)
+  (define-key *xygit-blob-mode-map* #\B 'xygit-blame))
 
 (pushnew '(xygit-blob-mode . "Revision") *minor-mode-alist* :key #'car)
 
@@ -1986,8 +2005,12 @@ non-nil。選んだ範囲に変更がなければ nil を返す。"
       (return (xygit-decode (xygit-unquote (match-string 1)))))))
 
 (defun xygit-visit-revision (repo item revisions)
-  "差分のファイルか行 ITEM の、その時点の版を開く。REVISIONS は (前 後) のコミット。消した行と
-消したファイルでは、前の版を開く。"
+  "差分のファイルか行 ITEM の、その時点の版を開く。"
+  (apply #'xygit-find-blob repo (xygit-item-revision item revisions)))
+
+(defun xygit-item-revision (item revisions)
+  "差分のファイルか行 ITEM の版を (コミット パス 行) で返す。REVISIONS は (前 後) のコミット。
+消した行と消したファイルでは、前の版にする。"
   (let* ((hunk (and (eq (xygit-item-type item) :hunk) (xygit-item-value item)))
 	 (diff (if hunk
 		   (xygit-item-diff item)
@@ -1998,10 +2021,9 @@ non-nil。選んだ範囲に変更がなければ nil を返す。"
 		   (or (xygit-diff-deleted-p diff)
 		       (and (plusp n)
 			    (string-match "^-" (or (nth (1- n) (xygit-hunk-lines hunk)) "")))))))
-    (xygit-find-blob repo
-		     (if old (first revisions) (second revisions))
-		     (if old (xygit-diff-old-path diff) (xygit-file-diff-path diff))
-		     (and hunk (xygit-hunk-line item old)))))
+    (list (if old (first revisions) (second revisions))
+	  (if old (xygit-diff-old-path diff) (xygit-file-diff-path diff))
+	  (and hunk (xygit-hunk-line item old)))))
 
 (defun xygit-read-blob (repo commit path)
   "COMMIT の PATH の中身 (バイト列) を返す。"
@@ -2087,7 +2109,7 @@ non-nil。選んだ範囲に変更がなければ nil を返す。"
       (setf (fourth xygit-blob) origin))
     (when line
       (goto-line line))
-    (message "~A の ~A (q で閉じる、o で今のファイルを開く)" (xygit-short-hash commit) path)
+    (message "~A の ~A (q で閉じる、o で今のファイル、B で blame)" (xygit-short-hash commit) path)
     buffer))
 
 (defun xygit-find-file-revision (ref)
@@ -2115,14 +2137,261 @@ non-nil。選んだ範囲に変更がなければ nil を返す。"
 (defun xygit-visit-file ()
   "カーソルのところのファイルの、作業ツリーにある今の版を開く。"
   (interactive)
-  (if xygit-blob
-      (let ((line (current-line-number)))
-	(xygit-visit-worktree (first xygit-blob) (third xygit-blob))
-	(goto-line line))
-    (let ((item (xygit-current-item)))
-      (unless (and item (member (xygit-item-type item) '(:entry :hunk)))
-	(plain-error "ファイルか差分のところで実行してください"))
-      (xygit-visit-item xygit-repo item))))
+  (cond (xygit-blob
+	 (let ((line (current-line-number)))
+	   (xygit-visit-worktree (first xygit-blob) (third xygit-blob))
+	   (goto-line line)))
+	((eq xygit-view :blame)
+	 (let ((line (xygit-blame-line-number)))
+	   (xygit-visit-worktree xygit-repo (getf xygit-data :path))
+	   (goto-line line)))
+	(t
+	 (let ((item (xygit-current-item)))
+	   (unless (and item (member (xygit-item-type item) '(:entry :hunk)))
+	     (plain-error "ファイルか差分のところで実行してください"))
+	   (xygit-visit-item xygit-repo item)))))
+
+;;; 行ごとの最後の変更 (blame)
+;;;
+;;; どの行を、どのコミットが最後に変えたかを表示する。B で、その変更の前の版にさかのぼり、
+;;; q で 1 つずつ戻る。画面の行は、見出しの 2 行のあとに、ファイルの行がそのまま並ぶ。
+
+(defstruct xygit-origin-commit	; 行を最後に変えたコミット
+  hash		; まだコミットしていなければ、0 だけ
+  (author "")
+  (time 0)	; universal-time
+  (previous nil))	; (コミット パス)。変更する前の版。なければ nil
+
+(defstruct xygit-blame-line
+  commit	; xygit-origin-commit
+  original	; そのコミットの版での行番号
+  path		; そのコミットの版でのパス
+  text)		; 内容 (バイト列)
+
+(defvar *xygit-blame-header-lines* 2)
+(defvar *xygit-blame-author-width* 11)
+
+;; さかのぼる前の (コミット パス 行) のリスト
+(defvar-local xygit-blame-stack nil)
+
+(defun xygit-uncommitted-p (hash)
+  (string-match "^0+$" hash))
+
+(defun xygit-parse-blame (output)
+  "git blame --porcelain の出力 (バイト列) を、xygit-blame-line のリストにする。"
+  (let ((commits (make-hash-table :test #'equal))
+	(paths (make-hash-table :test #'equal))
+	(lines nil) (commit nil) (number nil))
+    (dolist (l (xygit-lines output))
+      (cond ((and commit (string-match "^\t" l))
+	     (push (make-xygit-blame-line
+		    :commit commit :original number :text (subseq l 1)
+		    :path (gethash (xygit-origin-commit-hash commit) paths))
+		   lines)
+	     (setq commit nil))
+	    ((null commit)
+	     (when (string-match "^\\([0-9a-f]+\\) \\([0-9]+\\) [0-9]+" l)
+	       (let ((hash (match-string 1)))
+		 (setq number (parse-integer (match-string 2)))
+		 (setq commit (or (gethash hash commits)
+				  (setf (gethash hash commits)
+					(make-xygit-origin-commit :hash hash)))))))
+	    ((string-match "^author \\(.*\\)$" l)
+	     (setf (xygit-origin-commit-author commit) (xygit-decode (match-string 1))))
+	    ((string-match "^author-time \\([0-9]+\\)$" l)
+	     ;; 1970 年からの秒数を、1900 年からにする
+	     (setf (xygit-origin-commit-time commit)
+		   (+ (parse-integer (match-string 1)) 2208988800)))
+	    ((string-match "^previous \\([0-9a-f]+\\) \\(.*\\)$" l)
+	     (let ((hash (match-string 1)) (path (match-string 2)))
+	       (setf (xygit-origin-commit-previous commit)
+		     (list hash (xygit-decode (xygit-unquote path))))))
+	    ((string-match "^filename \\(.*\\)$" l)
+	     (setf (gethash (xygit-origin-commit-hash commit) paths)
+		   (xygit-decode (xygit-unquote (match-string 1)))))))
+    (nreverse lines)))
+
+(defun xygit-load-blame (repo commit path)
+  "COMMIT の時点 (nil なら作業ツリー) の PATH を調べる。"
+  (message "~A の変更の履歴を調べています..." path)
+  (multiple-value-bind (code out err)
+      (xygit-run repo `("blame" "--porcelain" ,@(and commit (list commit)) "--" ,path))
+    (unless (eql code 0)
+      (error "~A" (xygit-error-text err)))
+    (clear-message)
+    (let ((lines (xygit-parse-blame out)))
+      (list :title (format nil "blame: ~A (~A)" (xygit-display-path path)
+			   (if commit (concat (xygit-short-hash commit) " の時点") "作業ツリー"))
+	    :commit commit :path path :lines lines
+	    :encoding (xygit-content-encoding
+		       (format nil "~{~A~%~}" (mapcar #'xygit-blame-line-text lines)))))))
+
+(defun xygit-fit-column (string width)
+  "STRING を、画面で WIDTH 桁になるように、切るか空白を足す。"
+  (let ((column 0) (end 0))
+    (dotimes (i (length string))
+      (let ((w (char-columns (char string i))))
+	(when (> (+ column w) width)
+	  (return))
+	(incf column w)
+	(incf end)))
+    (concat (subseq string 0 end)
+	    (make-sequence 'string (- width column) :initial-element #\SPC))))
+
+(defun xygit-render-blame (data)
+  (xygit-insert (getf data :title) :section)
+  (insert "\n\n")
+  (let ((encoding (getf data :encoding))
+	(lines (getf data :lines))
+	(n 0))
+    (while lines
+      ;; 続いている同じコミットの行を、1 つの項目にする
+      (let* ((commit (xygit-blame-line-commit (car lines)))
+	     (hash (xygit-origin-commit-hash commit))
+	     (new (xygit-uncommitted-p hash))
+	     (short (if new "--------" (xygit-short-hash hash)))
+	     (date (if new
+		       (xygit-fit-column "" 10)
+		     (format-date-string "%Y-%m-%d" (xygit-origin-commit-time commit))))
+	     (author (xygit-fit-column (if new "未コミット"
+					 (xygit-display-path (xygit-origin-commit-author commit)))
+				       *xygit-blame-author-width*)))
+	(xygit-with-item (:type (if new :uncommitted :commit) :value hash
+			  :key (list :blame hash n))
+	  (while (and lines (eq (xygit-blame-line-commit (car lines)) commit))
+	    (xygit-insert short :hash)
+	    (insert " ")
+	    (xygit-insert date :date)
+	    (insert " ")
+	    (xygit-insert author :author)
+	    ;; ここまでを 32 桁にして、タブの位置がずれないようにする
+	    (insert "|"
+		    (substitute-string (convert-encoding-to-internal
+					encoding (xygit-blame-line-text (pop lines)))
+				       "\r$" "")
+		    "\n")
+	    (incf n)))))))
+
+(defun xygit-blame-line-number ()
+  "blame の画面のカーソルの行に当たる、ファイルの行番号を返す。"
+  (max 1 (- (current-line-number) *xygit-blame-header-lines*)))
+
+(defun xygit-show-blame (repo commit path line)
+  (xygit-show repo :blame "xygit-blame" #'(lambda () (xygit-load-blame repo commit path)))
+  (goto-line (+ *xygit-blame-header-lines*
+		(max 1 (min (or line 1) (length (getf xygit-data :lines)))))))
+
+(defun xygit-blame ()
+  "ファイルの各行を最後に変えたコミットを表示する。ファイルか過去の版のバッファ、xygit の
+画面のファイルや差分のところで使う。この画面の中では、カーソルの行の変更の前にさかのぼる。"
+  (interactive)
+  (if (eq xygit-view :blame)
+      (xygit-blame-previous)
+    (let ((origin (selected-buffer)))
+      (multiple-value-bind (repo commit path line)
+	  (values-list (xygit-blame-target))
+	(xygit-show-blame repo commit path line)
+	(setq xygit-blame-stack nil)
+	(setq xygit-origin-buffer origin)))))
+
+(defun xygit-blame-target ()
+  "xygit-blame で調べるものを (リポジトリ コミット パス 行) で返す。"
+  (cond (xygit-blob
+	 (list (first xygit-blob) (second xygit-blob) (third xygit-blob) (current-line-number)))
+	((eq buffer-mode 'xygit-mode)
+	 (let ((item (xygit-current-item))
+	       (revisions (getf xygit-data :revisions)))
+	   (unless (and item (member (xygit-item-type item) '(:entry :hunk)))
+	     (plain-error "ファイルか差分のところで実行してください"))
+	   (when (eq (xygit-item-area item) :untracked)
+	     (plain-error "まだ追跡していないファイルです"))
+	   (cons xygit-repo
+		 (if revisions
+		     (xygit-item-revision item revisions)
+		   (if (eq (xygit-item-type item) :hunk)
+		       (list nil (xygit-file-diff-path (xygit-item-diff item))
+			     (xygit-hunk-line item))
+		     (list nil (xygit-entry-path (xygit-item-value item)) 1))))))
+	(t
+	 (let* ((repo (xygit-find-repo))
+		(path (xygit-buffer-path repo)))
+	   ;; ファイルを調べるので、保存していないと行がずれる
+	   (when (buffer-modified-p (selected-buffer))
+	     (unless (yes-or-no-p "保存していない変更があります。保存してから表示しますか?")
+	       (quit))
+	     (save-buffer))
+	   (list repo nil path (current-line-number))))))
+
+(defun xygit-blame-previous ()
+  "カーソルの行の、最後の変更の前の版にさかのぼる。"
+  (let* ((repo xygit-repo)
+	 (line (or (nth (1- (xygit-blame-line-number)) (getf xygit-data :lines))
+		   (plain-error "ファイルの行で実行してください")))
+	 (commit (xygit-blame-line-commit line))
+	 (previous (or (xygit-origin-commit-previous commit)
+		       (plain-error "このファイルは、このコミットで加わりました。これより前はありません")))
+	 (number (xygit-previous-line repo line previous))
+	 (stack (cons (list (getf xygit-data :commit) (getf xygit-data :path)
+			    (xygit-blame-line-number))
+		      xygit-blame-stack))
+	 (origin xygit-origin-buffer))
+    (xygit-show-blame repo (first previous) (second previous) number)
+    (setq xygit-blame-stack stack)
+    (setq xygit-origin-buffer origin)
+    (message "~A の前の版です (q で戻る)"
+	     (let ((hash (xygit-origin-commit-hash commit)))
+	       (if (xygit-uncommitted-p hash) "未コミットの変更" (xygit-short-hash hash))))))
+
+(defun xygit-previous-line (repo line previous)
+  "LINE (xygit-blame-line) に当たる、変更する前の版 PREVIOUS での行番号を返す。"
+  (let* ((hash (xygit-origin-commit-hash (xygit-blame-line-commit line)))
+	 (number (xygit-blame-line-original line)))
+    (multiple-value-bind (code out)
+	(xygit-run repo
+		   (append '("diff" "-U0") *xygit-diff-options*
+			   (if (xygit-uncommitted-p hash)
+			       (list (first previous) "--" (second previous))
+			     (list (concat (first previous) ":" (second previous))
+				   (concat hash ":" (xygit-blame-line-path line))))))
+      (if (eql code 0)
+	  (xygit-map-line-back
+	   (mapcan #'(lambda (d) (mapcar #'xygit-hunk-header (xygit-file-diff-hunks d)))
+		   (xygit-parse-diff out))
+	   number)
+	number))))
+
+(defun xygit-map-line-back (headers number)
+  "差分の @@ の行のリスト HEADERS を使って、変更した後の行番号 NUMBER を、前の行番号にする。"
+  (let ((offset 0))
+    (dolist (h headers)
+      (when (string-match "^@@ -\\([0-9]+\\)\\(,\\([0-9]+\\)\\)? \\+\\([0-9]+\\)\\(,\\([0-9]+\\)\\)? @@" h)
+	(let* ((old (parse-integer (match-string 1)))
+	       (old-count (if (match-string 3) (parse-integer (match-string 3)) 1))
+	       (new (parse-integer (match-string 4)))
+	       (new-count (if (match-string 6) (parse-integer (match-string 6)) 1))
+	       ;; 0 行のときの番号は、その前の行を指す
+	       (first (if (zerop new-count) (1+ new) new)))
+	  (cond ((< number first)
+		 (return))
+		((< number (+ first new-count))
+		 (return-from xygit-map-line-back
+		   (max 1 (+ old (min (- number new) (max 0 (1- old-count)))))))
+		(t
+		 (setq offset (- (+ old old-count (if (zerop old-count) 1 0))
+				 (+ first new-count))))))))
+    (max 1 (+ number offset))))
+
+(defun xygit-quit-blame ()
+  "さかのぼる前の画面に戻る。なければ、開く前のバッファに戻る。"
+  (let ((origin xygit-origin-buffer)
+	(back (car xygit-blame-stack))
+	(rest (cdr xygit-blame-stack)))
+    (if back
+	(progn
+	  (apply #'xygit-show-blame xygit-repo back)
+	  (setq xygit-blame-stack rest)
+	  (setq xygit-origin-buffer origin))
+      (xygit-quit-to-origin))))
 
 ;;; 選んだもの
 
@@ -2696,6 +2965,7 @@ C-c ^ n / p で次・前の競合へ移り、C-c ^ o / t / b で、こちら・�
   S    すべてステージする      U    すべて外す
   k    変更を捨てる            w    コミットのハッシュをコピー
   e    競合を解決する          o    今のファイルを開く
+  B    行ごとの最後の変更 (blame)。その画面では、変更の前にさかのぼる
   (コミットの画面の RET は、ファイルのその時点の版を開く)
   (差分の中で行を選んで s / u / k を押すと、その行だけ)
 
