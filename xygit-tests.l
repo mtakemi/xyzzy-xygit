@@ -5,11 +5,11 @@
 ;;;
 ;;; xygit.l のテスト。実際の git で、一時フォルダにリポジトリを作って確かめる。
 ;;;
-;;; 1 つ上のフォルダで、次のように実行する。
-;;;   run-tests.bat xygit\xygit-tests.l
+;;; run-tests.bat で実行する。
 
-;; tramp は、WSL とリモートのテストだけで使う。なければ、そのテストは飛ばす
-(let ((tramp (merge-pathnames "../tramp/tramp-init.l" (directory-namestring *load-pathname*))))
+;; tramp は、WSL とリモートのテストだけで使う。隣に xyzzy-tramp のリポジトリがなければ、
+;; そのテストは飛ばす
+(let ((tramp (merge-pathnames "../xyzzy-tramp/tramp-init.l" (directory-namestring *load-pathname*))))
   (when (file-exist-p tramp)
     (load tramp)))
 (load (merge-pathnames "xygit.l" (directory-namestring *load-pathname*)))

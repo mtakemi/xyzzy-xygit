@@ -1,0 +1,30 @@
+; -*- Mode: Lisp; Encoding: utf-8 -*-
+; NetInstaller (xyzzy 0.2.2.300 以降に同梱) 用のパッケージの一覧。UTF-8 で保存すること。
+; 公開するときは、"version" と "time" (universal-time) を上げる。time が増えると更新と判定される。
+; "file"、"src"、"sha256" は CI が加えるので、書かない。手順は README.md。
+; ファイルを増やしたら "install-files" と、コンパイルするものは ni-install.l にも加える。
+; インストール先の xyzzy-extensions は、前の版から更新できるように変えない。
+("name" . "mtakemi/xyzzy-xygit")
+("author" . "mtakemi")
+("url" . "https://github.com/mtakemi/xyzzy-xygit")
+("description" . "xyzzy 0.2.2.300 以降 (派生版) の拡張 xygit")
+("packages"
+ (("name" . "xygit")
+  ("version" . "1.1.0")
+  ("time" . 4007573864)
+  ("description" . "xyzzy で Git を操作する画面 (Emacs の Magit を参考にしたもの)")
+  ("category" "Development")
+  ("depends")
+  ("changes" . "競合の解決 (e)、過去のコミットに変更を混ぜる機能 (c f)、ファイルの過去の版を開く機能、blame (B) を追加。コミットの画面の RET は、今のファイルではなくその時点の版を開く (今のファイルは o)")
+  ("notice" . "xyzzy 0.2.2.300 以降 (派生版) が必要です。
+https://github.com/mtakemi/xyzzy
+リモートと WSL のリポジトリでは、tramp も必要です (自動ではインストールされません)。
+.xyzzy に (ni-autoload) を書いて、xyzzy を起動し直してください。
+M-x xygit-status で始めます。")
+  ("install-files"
+   ("ni-autoload.l" . "site-lisp/ni-autoload/xyzzy-extensions/xygit.l")
+   ("ni-install.l" . "site-lisp/xygit/")
+   ("xygit.l" . "site-lisp/xygit/")
+   ("LICENSE" . "site-lisp/xygit/")
+   ("README.md" . "site-lisp/xygit/"))
+  ("load-after-install" . "site-lisp/xygit/ni-install.l")))
