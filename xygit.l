@@ -2582,13 +2582,17 @@ C-c ^ n / p で次・前の競合へ移り、C-c ^ o / t / b で、こちら・�
 
 (defun xygit-commit-menu ()
   (interactive)
-  (let ((repo xygit-repo))
+  (let ((repo xygit-repo)
+	(commit (xygit-commit-at-point)))
     (xygit-menu "コミット"
 		(list (list #\c "コミットする" #'(lambda () (xygit-commit-start repo)))
 		      (list #\a "直前のコミットを直す (メッセージも編集)"
 			    #'(lambda () (xygit-commit-amend repo '("--amend"))))
 		      (list #\e "直前のコミットに、ステージした変更を足す (メッセージはそのまま)"
 			    #'(lambda () (xygit-commit-extend repo)))
+		      (list #\f (format nil "ステージした変更を ~A に混ぜる (fixup)"
+					(or commit "過去のコミット"))
+			    #'(lambda () (xygit-commit-fixup repo commit)))
 		      (list #\w "直前のコミットのメッセージだけを直す"
 			    #'(lambda () (xygit-commit-amend repo '("--amend" "--only"))))))))
 
@@ -2614,9 +2618,9 @@ C-c ^ n / p で次・前の競合へ移り、C-c ^ o / t / b で、こちら・�
   (let ((name (xygit-output-line repo '("name-rev" "--name-only" "--no-undefined" "MERGE_HEAD"))))
     (format nil "Merge ~A~%" (if name (concat "branch '" name "'") "commit"))))
 
-(defun xygit-check-pushed (repo)
-  "直前のコミットがすでに送ってあれば、直してよいかを確認する。"
-  (let ((out (xygit-output repo '("branch" "-r" "--contains" "HEAD" "--format=%(refname:short)"))))
+(defun xygit-check-pushed (repo &optional (commit "HEAD"))
+  "COMMIT がすでに送ってあれば、直してよいかを確認する。"
+  (let ((out (xygit-output repo (list "branch" "-r" "--contains" commit "--format=%(refname:short)"))))
     (when (and out (string/= (string-trim "\r\n " out) "")
 	       (not (yes-or-no-p "このコミットは、すでに ~A に送ってあります。~%それでも直しますか?"
 				 (xygit-first-line out))))
@@ -2718,6 +2722,95 @@ C-c ^ n / p で次・前の競合へ移り、C-c ^ o / t / b で、こちら・�
       (ignore-errors (set-window-configuration conf))
       (delete-buffer buffer)
       (message "コミットをやめました"))))
+
+;;; 過去のコミットに混ぜる
+;;;
+;;; ステージした変更を "fixup! ハッシュ" のコミットにして、git rebase --autosquash で混ぜる。
+;;; 件名ではなくハッシュで指すので、同じ件名のコミットがほかにあっても間違えない。途中で競合
+;;; しなければ、ファイルの内容は変わらない。
+
+(defun xygit-commit-fixup (repo commit)
+  "ステージした変更を COMMIT に混ぜ、それより新しいコミットを作り直す。"
+  (unless commit
+    (plain-error "混ぜる先のコミットの行で実行してください"))
+  (let* ((hash (or (xygit-output-line repo (list "rev-parse" "-q" "--verify" (concat commit "^{commit}")))
+		   (plain-error "コミットが見つかりません: ~A" commit)))
+	 (parent (xygit-output-line repo (list "rev-parse" "-q" "--verify" (concat hash "^1"))))
+	 (range (if parent (concat parent "..HEAD") "HEAD")))
+    (when (xygit-operation repo)
+      (plain-error "マージやリベースの途中です。終わらせるか、中止してから実行してください"))
+    (unless (eql 0 (xygit-run repo (list "merge-base" "--is-ancestor" hash "HEAD")))
+      (plain-error "~A は、いまのブランチにありません (画面が古ければ g で更新)" commit))
+    ;; リベースすると、マージコミットがなくなって履歴が 1 列になってしまう
+    (when (string/= (or (xygit-output-line repo (list "rev-list" "--merges" "-n1" range)) "") "")
+      (plain-error "~A から先にマージコミットがあるので、混ぜられません" commit))
+    (let ((options (xygit-commit-all-options
+		    (getf (xygit-load-status repo) :status))))
+      (xygit-check-pushed repo hash)
+      (let ((newer (1- (parse-integer (xygit-output-line repo (list "rev-list" "--count" range)))))
+	    (pending (xygit-pending-fixups repo range)))
+	(unless (yes-or-no-p "~:[ステージした~;追跡しているファイルの~]変更を、次のコミットに混ぜますか?~%~%  ~A~@[~%~%これより新しい ~D 個のコミットも、作り直します。~]~@[~%~%次のコミットも、対応するコミットに混ざります。~{~%  ~A~}~]"
+			     options
+			     (xygit-output-line repo (list "log" "-1" "--format=%h %s" hash "--"))
+			     (and (plusp newer) newer)
+			     (and (plusp newer) (xygit-abbreviated-paths pending)))
+	  (quit))
+	(xygit-save-repo-buffers repo)
+	(if (zerop newer)
+	    (xygit-start-and-refresh repo `("commit" ,@options "--amend" "--no-edit"))
+	  (xygit-start repo `("commit" ,@options "-m" ,(concat "fixup! " hash))
+		       #'(lambda (ok text)
+			   (if ok
+			       (xygit-start-squash repo parent commit)
+			     (progn
+			       (xygit-after-change repo)
+			       (message "混ぜる変更をコミットできませんでした: ~A ($ で確認)"
+					(xygit-error-summary text))
+			       (ding))))))))))
+
+(defun xygit-commit-all-options (status)
+  "ステージした変更があれば nil を返す。なければ、すべてコミットするかを確認して、git commit
+に渡すオプションを返す。"
+  (cond ((xygit-entries status :unmerged)
+	 (plain-error "競合しているファイルがあります。解決してステージしてください"))
+	((xygit-entries status :staged)
+	 nil)
+	((and (xygit-entries status :unstaged)
+	      (yes-or-no-p "ステージした変更がありません。~%追跡しているファイルの変更を、すべてコミットしますか?"))
+	 '("--all"))
+	(t
+	 (plain-error "コミットする変更がありません"))))
+
+(defun xygit-pending-fixups (repo range)
+  "RANGE にある、まだ混ぜていない fixup! などのコミットのリスト。--autosquash で一緒に混ざる。"
+  (let ((out (xygit-output repo (list "log" "--format=%h %s" range "--"))))
+    (and out
+	 (remove-if-not #'(lambda (l) (string-match "^[^ ]+ \\(fixup\\|squash\\|amend\\)! " l))
+			(xygit-lines out)))))
+
+(defun xygit-start-squash (repo parent commit)
+  "最後の fixup! のコミットを COMMIT に混ぜる。PARENT は COMMIT の親で、なければ nil。"
+  (handler-case
+      (let ((before (xygit-output-line repo '("rev-parse" "--short" "HEAD"))))
+	(xygit-start repo (append '("rebase" "-i" "--autosquash" "--autostash")
+				  (list (or parent "--root")))
+		     #'(lambda (ok text)
+			 (xygit-after-change repo)
+			 (if ok
+			     (message "~A に混ぜました (混ぜる前に戻すには git reset --keep ~A)" commit before)
+			   (progn
+			     (message (cond ((string/= (or (xygit-output repo '("ls-files" "-u")) "") "")
+					     "混ぜる途中で競合しました。解決してステージし、r r で続けてください (r a で中止)")
+					    ((xygit-operation repo)
+					     "混ぜる途中で止まりました。$ で確認し、r r で続けるか、r a で中止してください")
+					    (t
+					     "混ぜられませんでした。変更は、最後のコミット (fixup!) に入っています ($ で確認)")))
+			     (ding))))))
+    ;; タイマーから呼ばれるので、エラーは自分で知らせる
+    (error (c)
+      (xygit-after-change repo)
+      (message "混ぜられませんでした。変更は、最後のコミット (fixup!) に入っています: ~A" c)
+      (ding))))
 
 ;;; ログと差分
 

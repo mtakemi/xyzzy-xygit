@@ -1074,6 +1074,143 @@ c
 		   (ed::xygit-count-conflicts)))))
   => ((t 2) (t 10) (nil 10) (t 10) (t 2) (nil 2) 2))
 
+;;; 過去のコミットに混ぜる
+
+(defun xygit-tests--fixup (string)
+  "STRING のある行のコミットに混ぜて、終わるまで待つ。"
+  (xygit-tests--goto string)
+  (ed::xygit-commit-menu)
+  (xygit-tests--wait))
+
+(defun xygit-tests--error (fn)
+  (handler-case (progn (funcall fn) :no-error)
+    (error (c) (format nil "~A" c))
+    (quit () :quit)))
+
+(deftest xygit-fixup ()
+  "途中のコミットに混ぜる。件名が同じほかのコミットには混ざらず、ステージしていない変更は残る"
+  (with-xygit-tests-repo (:keys '(#\f))
+    (xygit-tests--commit "0" '("a" "0\n") '("z" "z\n"))
+    (xygit-tests--commit "同じ" '("b" "b\n"))
+    (xygit-tests--commit "目印" '("c" "c\n"))
+    (xygit-tests--commit "同じ" '("d" "d\n"))
+    (let ((target (xygit-tests--git "rev-parse" "--short" "HEAD~2")))
+      (xygit-tests--write "b" "fixed\n")
+      (xygit-tests--git "add" "b")
+      (xygit-tests--write "z" "unstaged\n")
+      (xygit-tests--open)
+      (xygit-tests--fixup (concat target " 同じ"))
+      (list (xygit-tests--git "log" "--format=%s")
+	    (xygit-tests--git "show" "HEAD~2:b")
+	    (xygit-tests--git "show" "--format=" "--name-only" "HEAD")
+	    (xygit-tests--git "status" "--short")
+	    (xygit-tests--git "stash" "list"))))
+  => ("同じ
+目印
+同じ
+0" "fixed" "d" " M z" ""))
+
+(deftest xygit-fixup-root-and-head ()
+  "最初のコミットと、直前のコミットに混ぜる。ステージしていなければ、確認してすべて混ぜる"
+  (with-xygit-tests-repo (:keys '(#\f #\f))
+    (xygit-tests--commit "最初" '("a" "a\n"))
+    (xygit-tests--commit "最後" '("b" "b\n"))
+    (xygit-tests--write "a" "a2\n")
+    (xygit-tests--open)
+    (xygit-tests--fixup "最初")
+    (let ((root (xygit-tests--git "show" "HEAD^:a")))
+      (xygit-tests--write "b" "b2\n")
+      (ed::xygit-refresh)
+      (goto-char (point-max))
+      (scan-buffer "最近のコミット" :reverse t)
+      (forward-line 1)
+      (ed::xygit-commit-menu)
+      (xygit-tests--wait)
+      (list root (xygit-tests--git "show" "HEAD:b") (xygit-tests--git "log" "--format=%s")
+	    (xygit-tests--git "status" "--short"))))
+  => ("a2" "b2" "最後
+最初" ""))
+
+(deftest xygit-fixup-conflict ()
+  "混ぜる途中で競合したら、解決して続けられる"
+  (with-xygit-tests-repo (:keys '(#\f #\t #\r))
+    (xygit-tests--commit "0" '("x" "x\n"))
+    (xygit-tests--commit "one" '("a" "one\n"))
+    (xygit-tests--commit "two" '("a" "two\n"))
+    (xygit-tests--write "a" "three\n")
+    (xygit-tests--git "add" "a")
+    (xygit-tests--open)
+    (xygit-tests--fixup " one")
+    (let ((during (and (string-match "途中:     リベース" (xygit-tests--view)) t)))
+      (xygit-tests--goto "競合 a")
+      (ed::xygit-conflict-menu)
+      (ed::xygit-rebase-menu)
+      (xygit-tests--wait)
+      (list during
+	    (xygit-tests--git "show" "HEAD:a")
+	    ;; one に three を混ぜたあと、two でもう一度競合する
+	    (and (string-match "競合 a" (xygit-tests--view)) t))))
+  => (t "three" t))
+
+(deftest xygit-fixup-refused ()
+  "混ぜられないときは、何も変えない"
+  (with-xygit-tests-repo ()
+    (let ((repo (ed::make-xygit-repo :kind :local :root *xygit-tests-dir*)))
+      (flet ((try (commit)
+	       (xygit-tests--error #'(lambda () (ed::xygit-commit-fixup repo commit)))))
+	(xygit-tests--commit "1" '("a" "a\n"))
+	(let ((nothing (try "HEAD")))
+	  (xygit-tests--git "checkout" "-q" "-b" "topic")
+	  (xygit-tests--commit "t" '("t" "t\n"))
+	  (xygit-tests--git "checkout" "-q" "main")
+	  (xygit-tests--commit "m" '("m" "m\n"))
+	  (xygit-tests--write "a" "x\n")
+	  (xygit-tests--git "add" "a")
+	  (let ((other (try "topic"))
+		(none (try nil)))
+	    (xygit-tests--git "stash" "-q")
+	    (xygit-tests--git "merge" "-q" "--no-edit" "topic")
+	    (xygit-tests--git "stash" "pop" "-q" "--index")
+	    (let ((merge (try "HEAD~1")) (head (try "HEAD")))
+	      (list (and (string-match "変更がありません" nothing) t)
+		    (and (string-match "いまのブランチにありません" other) t)
+		    (and (string-match "コミットの行" none) t)
+		    (and (string-match "マージコミット" merge) t)
+		    (and (string-match "マージコミット" head) t)
+		    (xygit-tests--git "log" "--format=%s" "--first-parent")
+		    (xygit-tests--git "status" "--short"))))))))
+  => (t t t t t "Merge branch 'topic'
+m
+1" "M  a"))
+
+(deftest xygit-fixup-confirmation ()
+  "送ったコミットなら先に確認する。残っている fixup! も一緒に混ざることを知らせる"
+  (with-xygit-tests-repo ()
+    (let ((repo (ed::make-xygit-repo :kind :local :root *xygit-tests-dir*))
+	  (asked nil) (answers (list t nil nil)))
+      (xygit-tests--commit "1" '("a" "a\n"))
+      (xygit-tests--git "update-ref" "refs/remotes/origin/main" "HEAD")
+      (xygit-tests--commit "2" '("b" "b\n"))
+      (xygit-tests--commit "fixup! 2" '("b" "b2\n"))
+      (xygit-tests--write "a" "x\n")
+      (xygit-tests--git "add" "a")
+      (with-fake-functions
+	  ((yes-or-no-p (fmt &rest args)
+	     (push (apply #'format nil fmt args) asked)
+	     (pop answers)))
+	(let ((results (list (xygit-tests--error #'(lambda () (ed::xygit-commit-fixup repo "HEAD~2")))
+			     (xygit-tests--error #'(lambda () (ed::xygit-commit-fixup repo "HEAD~2"))))))
+	  (list results
+		(length asked)
+		(and (string-match "origin/main に送って" (first asked)) t)
+		(and (string-match "新しい 2 個のコミット" (second asked)) t)
+		(and (string-match "fixup! 2" (second asked)) t)
+		(xygit-tests--git "log" "--format=%s")
+		(xygit-tests--git "status" "--short"))))))
+  => ((:quit :quit) 3 t t t "fixup! 2
+2
+1" "M  a"))
+
 ;;; ログとコミットの表示
 
 (deftest xygit-log-and-commit-view ()
