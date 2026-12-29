@@ -5,14 +5,14 @@ xyzzy で Git を操作する画面です。Emacs の [Magit](https://magit.vc/)
 ## 必要なもの
 
 - xyzzy の[派生版](https://github.com/mtakemi/xyzzy)（0.2.2.300 以降）。オリジナルの 0.2.2.235 では動きません。
-- リモート（`/ssh:`・`/docker:` など）と WSL のリポジトリを使うときは、拡張の [tramp](https://github.com/mtakemi/xyzzy-tramp)。その接続を通して git を動かします。手元のリポジトリだけなら要りません。
+- リモート（`/ssh:`・`/docker:` など）と WSL のリポジトリを使うときは、拡張の [tramp](../tramp/README.md)。その接続を通して git を動かします。手元のリポジトリだけなら要りません。
 - git 2.26 以降（`--pathspec-from-file` を使います）。リモートや WSL のリポジトリでは、その中の git を使います。
 
 ## 入れ方
 
-NetInstaller で入れる方法は、[xyzzy-extensions の README](https://github.com/mtakemi/xyzzy-extensions#readme) にあります。
+NetInstaller で入れる方法は、[1 つ上の README](https://github.com/mtakemi/xyzzy-extensions#readme) にあります。
 
-手作業で入れるときは、このリポジトリのファイルを `site-lisp` の `xygit` フォルダに置き（リモートや WSL でも使うなら、[tramp](https://github.com/mtakemi/xyzzy-tramp) のファイルも `tramp` フォルダに置きます）、`.xyzzy` に次のように書きます。
+手作業で入れるときは、`xygit` のフォルダ（リモートや WSL でも使うなら `tramp` のフォルダも）を `site-lisp` に置き、`.xyzzy` に次のように書きます。
 
 ```lisp
 (load-library "tramp/tramp-init")  ; tramp も使うとき
@@ -94,10 +94,10 @@ git が聞いたユーザー名とパスワードは、成功したときだけ�
 - 差分の文字コードは、ファイルの内容から推測して表示します。ステージなどには元のバイト列を使うので、表示が化けていても内容は壊れません。
 - 手元と WSL では、Shift_JIS にない文字を含む名前のファイルを開くことと、追跡していないそのようなファイルを捨てることはできません（別のファイルを指してしまうので、何もせずにエラーにします）。リモートではできます。
 
+## テスト
+
+1 つ上のフォルダの `run-tests.bat xygit\xygit-tests.l` で実行します。一時フォルダにリポジトリを作って、実際の git で確かめます。
+
 ## ライセンス
 
-GPL-3.0-or-later です。全文は [LICENSE](LICENSE) にあります。
-
-## 開発
-
-テストと公開の手順は、[DEVELOPMENT.md](https://github.com/mtakemi/xyzzy-xygit/blob/main/DEVELOPMENT.md) にあります。
+GPL-3.0-or-later です。全文は `LICENSE` にあります。

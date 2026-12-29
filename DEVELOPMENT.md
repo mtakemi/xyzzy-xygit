@@ -15,14 +15,14 @@ run-tests.bat
 
 ## 公開するとき
 
-`v1.1.0` のように、版と同じ番号のタグを push すると、GitHub Actions（`.github/workflows/release.yml`）が、配布する zip と `packages.l` を作り、Release の下書きに付けます。Release に付く `packages.l` は、このリポジトリのものに zip の URL と SHA-256 を加えたものです。
+`v1.0.1` のように、版と同じ番号のタグを push すると、GitHub Actions（`.github/workflows/release.yml`）が、配布する zip と `packages.l` を作り、Release の下書きに付けます。Release に付く `packages.l` は、このリポジトリのものに zip の URL と SHA-256 を加えたものです。
 
 1. `packages.l` の `version`、`time`、`changes` を書き換えて push します。`time` は `(get-universal-time)` の値で、これが増えると「更新あり」と判定されます。
 2. タグを付けて push します。
 
    ```
-   git tag -a v1.1.0 -m "v1.1.0"
-   git push origin v1.1.0
+   git tag -a v1.0.1 -m "v1.0.1"
+   git push origin v1.0.1
    ```
 
 3. できた下書きの内容を確かめて、GitHub の画面で公開します。
@@ -35,11 +35,11 @@ run-tests.bat
 zip を作るところだけを手元で試すこともできます。`dist` にできます。
 
 ```
-docker run --rm -v "${PWD}:/w" -w /w python:3-slim python .github/make-release.py --tag v1.1.0 --repo mtakemi/xyzzy-xygit
+docker run --rm -v "${PWD}:/w" -w /w python:3-slim python .github/make-release.py --tag v1.0.1 --repo mtakemi/xyzzy-xygit
 ```
 
 zip と `packages.l` には、このリポジトリの CI で作ったことの証明（artifact attestation）を付けます。[GitHub CLI](https://cli.github.com/) で確かめられます。NetInstaller が確かめるのは SHA-256 だけです。
 
 ```
-gh attestation verify xygit-1.1.0.zip --repo mtakemi/xyzzy-xygit
+gh attestation verify xygit-1.0.1.zip --repo mtakemi/xyzzy-xygit
 ```

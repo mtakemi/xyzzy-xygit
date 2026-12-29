@@ -10,21 +10,21 @@
 ("description" . "xyzzy 0.2.2.300 以降 (派生版) の拡張 xygit")
 ("packages"
  (("name" . "xygit")
-  ("version" . "1.1.0")
-  ("time" . 4007573864)
+  ("version" . "1.0.1")
+  ("time" . 4007152894)
   ("description" . "xyzzy で Git を操作する画面 (Emacs の Magit を参考にしたもの)")
   ("category" "Development")
   ("depends")
-  ("changes" . "競合の解決 (e)、過去のコミットに変更を混ぜる機能 (c f)、ファイルの過去の版を開く機能、blame (B) を追加。コミットの画面の RET は、今のファイルではなくその時点の版を開く (今のファイルは o)")
+  ("changes" . "status の画面で q を押しても閉じないのを修正")
   ("notice" . "xyzzy 0.2.2.300 以降 (派生版) が必要です。
 https://github.com/mtakemi/xyzzy
 リモートと WSL のリポジトリでは、tramp も必要です (自動ではインストールされません)。
 .xyzzy に (ni-autoload) を書いて、xyzzy を起動し直してください。
 M-x xygit-status で始めます。")
   ("install-files"
-   ("ni-autoload.l" . "site-lisp/ni-autoload/xyzzy-extensions/xygit.l")
-   ("ni-install.l" . "site-lisp/xygit/")
-   ("xygit.l" . "site-lisp/xygit/")
+   ("xygit/ni-autoload.l" . "site-lisp/ni-autoload/xyzzy-extensions/xygit.l")
+   ("xygit/ni-install.l" . "site-lisp/xygit/")
+   ("xygit/xygit.l" . "site-lisp/xygit/")
    ("LICENSE" . "site-lisp/xygit/")
-   ("README.md" . "site-lisp/xygit/"))
+   ("xygit/README.md" . "site-lisp/xygit/"))
   ("load-after-install" . "site-lisp/xygit/ni-install.l")))
