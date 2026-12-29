@@ -32,7 +32,8 @@
 	  *xygit-git-program* *xygit-git-arguments* *xygit-log-count* *xygit-recent-count*
 	  *xygit-faces* *xygit-save-buffers* *xygit-mode-map* *xygit-commit-mode-map*
 	  xygit-conflict-mode *xygit-conflict-mode-map* xygit-next-conflict xygit-previous-conflict
-	  xygit-keep-ours xygit-keep-theirs xygit-keep-both))
+	  xygit-keep-ours xygit-keep-theirs xygit-keep-both
+	  xygit-find-file-revision *xygit-blob-mode-map*))
 
 ;;; 設定
 
@@ -1001,6 +1002,9 @@
 
 ;;; リポジトリを探す
 
+;; ファイルの過去の版のバッファなら、(リポジトリ コミット パス 開く前のバッファ)
+(defvar-local xygit-blob nil)
+
 (defun xygit-directory-location ()
   "カレントバッファのディレクトリを (種類 パス VEC) で返す。"
   ;; tramp を読み込んでいなければ、リモートのバッファもない
@@ -1016,6 +1020,8 @@
 
 (defun xygit-find-repo (&optional noerror)
   "カレントバッファのディレクトリを含むリポジトリを返す。"
+  (when xygit-blob
+    (return-from xygit-find-repo (first xygit-blob)))
   (multiple-value-bind (kind path vec)
       (values-list (xygit-directory-location))
     (let ((repo (make-xygit-repo :kind kind :vec vec
@@ -1644,8 +1650,11 @@ non-nil。選んだ範囲に変更がなければ nil を返す。"
 						    "Merge:  %P%n%n%B")
 					    "--date=iso" commit "--"))
 		   (error "コミットが見つかりません: ~A" commit)))
-	 (merge (and (string-match "^Merge:  \\([^\n]*\\)$" text)
-		     (find #\SPC (match-string 1)))))
+	 (hash (and (string-match "^commit \\([0-9a-f]+\\)$" text)
+		    (match-string 1)))
+	 (parents (and (string-match "^Merge:  \\([^\n]*\\)$" text)
+		       (split-string (match-string 1) #\SPC)))
+	 (merge (cdr parents)))
     (multiple-value-bind (code out err)
 	(xygit-run repo (if merge
 			    (append '("diff") *xygit-diff-options*
@@ -1657,15 +1666,24 @@ non-nil。選んだ範囲に変更がなければ nil を返す。"
 	    :text (if merge
 		      (concat text "\n(1 番目の親との差分)\n")
 		    (substitute-string text "^Merge:  [^\n]*\n" ""))
+	    :revisions (and hash (list (car parents) hash))
 	    :diffs (xygit-parse-diff out)))))
 
-(defun xygit-load-diff (repo title args)
+(defun xygit-load-diff (repo title args &optional refs)
+  "ARGS の差分を読み込む。REFS は、2 つのコミットの差分なら、その (前 後)。"
   (multiple-value-bind (code out err)
       (xygit-run repo (append '("diff") *xygit-diff-options* args '("--")))
     (unless (eql code 0)
       (error "~A" (xygit-error-text err)))
     (let ((diffs (xygit-parse-diff out)))
-      (list :title title :text (if diffs "" "差分はありません\n") :diffs diffs))))
+      (list :title title :text (if diffs "" "差分はありません\n") :diffs diffs
+	    :revisions (and refs (xygit-commit-hashes repo refs))))))
+
+(defun xygit-commit-hashes (repo refs)
+  "REFS のコミットのハッシュのリスト。1 つでもコミットでなければ nil。"
+  (let ((out (xygit-output repo (cons "rev-parse"
+				      (mapcar #'(lambda (r) (concat r "^{commit}")) refs)))))
+    (and out (xygit-lines (substitute-string out "\r" "")))))
 
 (defun xygit-refresh ()
   "画面を、いまのリポジトリの状態に更新する。"
@@ -1685,7 +1703,7 @@ non-nil。選んだ範囲に変更がなければ nil を返す。"
 	       (#\$ xygit-show-process) (#\C-g xygit-cancel)
 	       (#\n xygit-next-item) (#\p xygit-previous-item)
 	       (#\M-n xygit-next-section) (#\M-p xygit-previous-section)
-	       (#\TAB xygit-toggle) (#\RET xygit-visit)
+	       (#\TAB xygit-toggle) (#\RET xygit-visit) (#\o xygit-visit-file)
 	       (#\SPC next-page) (#\C-h previous-page)
 	       (#\s xygit-stage) (#\S xygit-stage-all)
 	       (#\u xygit-unstage) (#\U xygit-unstage-all)
@@ -1873,52 +1891,63 @@ non-nil。選んだ範囲に変更がなければ nil を返す。"
   (interactive)
   (xygit-goto-item #'xygit-section-p t))
 
-(defun xygit-hunk-line (item)
-  "差分の中のカーソルの行に当たる、新しいファイルの行番号を返す。"
+(defun xygit-hunk-line (item &optional old)
+  "差分の中のカーソルの行に当たる、新しいファイル (OLD なら変更する前) の行番号を返す。"
   (let ((n (xygit-lines-between (xygit-item-start item) (point)))
 	(line (progn
-		(string-match "^@@ -[0-9,]+ \\+\\([0-9]+\\)" (xygit-hunk-header (xygit-item-value item)))
-		(parse-integer (match-string 1)))))
+		(string-match "^@@ -\\([0-9]+\\)[0-9,]* \\+\\([0-9]+\\)"
+			      (xygit-hunk-header (xygit-item-value item)))
+		(parse-integer (match-string (if old 1 2))))))
     (dolist (l (xygit-hunk-lines (xygit-item-value item)))
       (when (<= (decf n) 0)
 	(return))
-      (unless (string-match "^[-\\]" l)
+      (unless (string-match (if old "^[+\\]" "^[-\\]") l)
 	(incf line)))
     (max line 1)))
 
 (defun xygit-visit ()
-  "カーソルのところのファイルやコミットを開く。"
+  "カーソルのところのファイルやコミットを開く。コミットの画面などのファイルは、その時点の
+版を開く (今のファイルは xygit-visit-file)。"
   (interactive)
   (let* ((item (or (xygit-current-item) (quit)))
-	 (repo xygit-repo))
+	 (repo xygit-repo)
+	 (revisions (getf xygit-data :revisions)))
     (case (xygit-item-type item)
       (:commit (xygit-show-commit repo (xygit-item-value item)))
       (:stash
        (let ((stash (xygit-item-value item)))
 	 (xygit-show repo :commit "xygit-commit"
 		     #'(lambda ()
-			 (let ((data (xygit-load-diff repo (format nil "スタッシュ ~A" stash)
-						      (list (concat stash "^1") stash))))
-			   data)))))
+			 (let ((refs (list (concat stash "^1") stash)))
+			   (xygit-load-diff repo (format nil "スタッシュ ~A" stash) refs refs))))))
       (:section (xygit-toggle))
-      (t
-       (let* ((path (if (eq (xygit-item-type item) :hunk)
-			(xygit-file-diff-path (xygit-item-diff item))
-		      (xygit-entry-path (xygit-item-value item))))
-	      (line (and (eq (xygit-item-type item) :hunk)
-			 (xygit-hunk-line item)))
-	      (file (xygit-repo-file-name repo path)))
-	 (when (string-match "/$" path)
-	   (plain-error "ディレクトリです: ~A" path))
-	 (xygit-check-file-names repo (list path))
-	 (when (and (not (eq (xygit-repo-kind repo) :remote))
-		    (not (file-exist-p file)))
-	   (plain-error "ファイルがありません: ~A" path))
-	 (if (eq (xygit-item-area item) :unmerged)
-	     (xygit-visit-conflict repo path)
-	   (find-file file))
-	 (when line
-	   (goto-line line)))))))
+      (t (if revisions
+	     (xygit-visit-revision repo item revisions)
+	   (xygit-visit-item repo item))))))
+
+(defun xygit-visit-item (repo item)
+  "ファイルか差分 ITEM の、作業ツリーのファイルを開く。"
+  (let* ((hunk (eq (xygit-item-type item) :hunk))
+	 (path (if hunk
+		   (xygit-file-diff-path (xygit-item-diff item))
+		 (xygit-entry-path (xygit-item-value item))))
+	 (line (and hunk (xygit-hunk-line item))))
+    (if (eq (xygit-item-area item) :unmerged)
+	(xygit-visit-conflict repo path)
+      (xygit-visit-worktree repo path))
+    (when line
+      (goto-line line))))
+
+(defun xygit-visit-worktree (repo path)
+  "作業ツリーの PATH を開く。"
+  (when (string-match "/$" path)
+    (plain-error "ディレクトリです: ~A" path))
+  (xygit-check-file-names repo (list path))
+  (let ((file (xygit-repo-file-name repo path)))
+    (when (and (not (eq (xygit-repo-kind repo) :remote))
+	       (not (file-exist-p file)))
+      (plain-error "ファイルがありません: ~A" path))
+    (find-file file)))
 
 (defun xygit-show-commit (repo commit)
   (xygit-show repo :commit "xygit-commit" #'(lambda () (xygit-load-commit repo commit))))
@@ -1930,6 +1959,170 @@ non-nil。選んだ範囲に変更がなければ nil を返す。"
 	 (hash (xygit-output-line xygit-repo (list "rev-parse" "--verify" commit))))
     (copy-to-clipboard hash)
     (message "~A" hash)))
+
+;;; ファイルの過去の版
+;;;
+;;; コミットの画面などで RET を押すと、差分のもとになった版を読み取り専用のバッファに開く。
+;;; ファイルとは結び付けないので、保存しても作業ツリーのファイルは変わらない。
+
+(defvar-local xygit-blob-mode nil)
+
+(defvar *xygit-blob-mode-map* nil)
+(unless *xygit-blob-mode-map*
+  (setq *xygit-blob-mode-map* (make-sparse-keymap))
+  (define-key *xygit-blob-mode-map* #\q 'xygit-quit-blob)
+  (define-key *xygit-blob-mode-map* #\o 'xygit-visit-file))
+
+(pushnew '(xygit-blob-mode . "Revision") *minor-mode-alist* :key #'car)
+
+(defun xygit-diff-deleted-p (diff)
+  (some #'(lambda (l) (string-match "^deleted file mode " l))
+	(xygit-file-diff-header diff)))
+
+(defun xygit-diff-old-path (diff)
+  "差分 DIFF の、変更する前のファイル名を返す。"
+  (dolist (line (xygit-file-diff-header diff) (xygit-file-diff-path diff))
+    (when (string-match "^\\(?:rename\\|copy\\) from \\(.*\\)$" line)
+      (return (xygit-decode (xygit-unquote (match-string 1)))))))
+
+(defun xygit-visit-revision (repo item revisions)
+  "差分のファイルか行 ITEM の、その時点の版を開く。REVISIONS は (前 後) のコミット。消した行と
+消したファイルでは、前の版を開く。"
+  (let* ((hunk (and (eq (xygit-item-type item) :hunk) (xygit-item-value item)))
+	 (diff (if hunk
+		   (xygit-item-diff item)
+		 (find (xygit-entry-path (xygit-item-value item)) (getf xygit-data :diffs)
+		       :key #'xygit-file-diff-path :test #'string=)))
+	 (n (if hunk (xygit-lines-between (xygit-item-start item) (point)) 0))
+	 (old (and (first revisions)
+		   (or (xygit-diff-deleted-p diff)
+		       (and (plusp n)
+			    (string-match "^-" (or (nth (1- n) (xygit-hunk-lines hunk)) "")))))))
+    (xygit-find-blob repo
+		     (if old (first revisions) (second revisions))
+		     (if old (xygit-diff-old-path diff) (xygit-file-diff-path diff))
+		     (and hunk (xygit-hunk-line item old)))))
+
+(defun xygit-read-blob (repo commit path)
+  "COMMIT の PATH の中身 (バイト列) を返す。"
+  (when (find #\LFD path)
+    (plain-error "名前に改行を含むファイルの過去の版は、開けません"))
+  ;; 名前をコマンドラインに書かないように、標準入力で渡す
+  (multiple-value-bind (code out err)
+      (xygit-run repo '("cat-file" "--batch") (xygit-encode (concat commit ":" path "\n")))
+    (unless (eql code 0)
+      (error "~A" (xygit-error-text err)))
+    (let* ((start (or (position #\LFD out) (length out)))
+	   (header (subseq out 0 start)))
+      (unless (string-match "^[0-9a-f]+ blob \\([0-9]+\\)$" header)
+	(plain-error "~A には、このファイルがありません: ~A" (xygit-short-hash commit) path))
+      (let ((size (parse-integer (match-string 1))))
+	(when (< (length out) (+ start 1 size))
+	  (error "ファイルの内容を正しく受け取れませんでした: ~A" path))
+	(subseq out (1+ start) (+ start 1 size))))))
+
+(defun xygit-short-hash (commit)
+  (if (string-match "^[0-9a-f]\\{40,\\}$" commit)
+      (subseq commit 0 8)
+    commit))
+
+(defun xygit-insert-contents (bytes)
+  "ファイルの中身 BYTES を、文字コードと改行コードを判定してカレントバッファに入れる。"
+  (let ((file (make-temp-file-name)))
+    (unwind-protect
+	(let ((*expected-fileio-encoding*
+	       (if (eql (string-match (format nil "~C~C~C" (code-char #xef) (code-char #xbb)
+					      (code-char #xbf))
+				      bytes)
+			0)
+		   *encoding-utf8*
+		 (xygit-content-encoding bytes))))
+	  (declare (special *expected-fileio-encoding*))
+	  (xygit-write-bytes file bytes)
+	  (insert-file-contents file))
+      (delete-file file :if-does-not-exist :skip :if-access-denied :skip))))
+
+(defun xygit-find-blob (repo commit path &optional line)
+  "COMMIT (ハッシュ) の時点の PATH を、読み取り専用のバッファに開いて LINE 行目へ移る。"
+  (let ((origin (selected-buffer))
+	(buffer (find-if #'(lambda (b)
+			     (let ((blob (buffer-local-value b 'xygit-blob)))
+			       (and blob
+				    (xygit-repo-equal (first blob) repo)
+				    (string= (second blob) commit)
+				    (string= (third blob) path))))
+			 (buffer-list))))
+    (if buffer
+	(set-buffer buffer)
+      (let ((bytes (xygit-read-blob repo commit path))
+	    (name (xygit-display-path (subseq path (1+ (or (position #\/ path :from-end t) -1)))))
+	    (done nil))
+	(setq buffer (create-new-buffer (format nil "~A (~A)" name (xygit-short-hash commit))))
+	(unwind-protect
+	    (save-excursion
+	      (set-buffer buffer)
+	      (xygit-insert-contents bytes)
+	      (let ((mode (cdr (assoc-if #'(lambda (x) (string-matchp x name)) *auto-mode-alist*))))
+		;; ファイル名のないバッファを考えていないモードでも、中身は見られるようにする
+		(when mode
+		  (ignore-errors (funcall mode))))
+	      ;; モードを変えると消えるので、あとで設定する
+	      (setq xygit-blob (list repo commit path nil))
+	      (setq xygit-blob-mode t)
+	      (set-minor-mode-map *xygit-blob-mode-map*)
+	      (make-local-variable 'need-not-save)
+	      (setq need-not-save t)
+	      (make-local-variable 'auto-save)
+	      (setq auto-save nil)
+	      (when (eq (xygit-repo-kind repo) :local)
+		(set-default-directory (xygit-repo-root repo)))
+	      (goto-char (point-min))
+	      (set-buffer-modified-p nil)
+	      (setq buffer-read-only t)
+	      (setq done t))
+	  (unless done
+	    (delete-buffer buffer)))
+	(set-buffer buffer)))
+    (unless (eq buffer origin)
+      (setf (fourth xygit-blob) origin))
+    (when line
+      (goto-line line))
+    (message "~A の ~A (q で閉じる、o で今のファイルを開く)" (xygit-short-hash commit) path)
+    buffer))
+
+(defun xygit-find-file-revision (ref)
+  "カレントバッファのファイルの、REF (ブランチやコミット) の時点の版を開く。"
+  (interactive
+      (list (xygit-read-ref "Revision: " (xygit-find-repo)
+			    '("refs/heads" "refs/remotes" "refs/tags") "HEAD")))
+  (let* ((repo (xygit-find-repo))
+	 (path (xygit-buffer-path repo))
+	 (line (current-line-number)))
+    (xygit-find-blob repo
+		     (or (xygit-output-line repo (list "rev-parse" "-q" "--verify"
+						       (concat (xygit-check-ref ref) "^{commit}")))
+			 (plain-error "コミットが見つかりません: ~A" ref))
+		     path line)))
+
+(defun xygit-quit-blob ()
+  "過去の版のバッファを閉じて、開く前のバッファに戻る。"
+  (interactive)
+  (let ((origin (fourth xygit-blob)))
+    (delete-buffer (selected-buffer))
+    (when (and origin (not (deleted-buffer-p origin)))
+      (set-buffer origin))))
+
+(defun xygit-visit-file ()
+  "カーソルのところのファイルの、作業ツリーにある今の版を開く。"
+  (interactive)
+  (if xygit-blob
+      (let ((line (current-line-number)))
+	(xygit-visit-worktree (first xygit-blob) (third xygit-blob))
+	(goto-line line))
+    (let ((item (xygit-current-item)))
+      (unless (and item (member (xygit-item-type item) '(:entry :hunk)))
+	(plain-error "ファイルか差分のところで実行してください"))
+      (xygit-visit-item xygit-repo item))))
 
 ;;; 選んだもの
 
@@ -2267,20 +2460,15 @@ C-c ^ n / p で次・前の競合へ移り、C-c ^ o / t / b で、こちら・�
 
 (defun xygit-visit-conflict (repo path)
   "競合しているファイル PATH を開いて、最初の競合へ移る。"
-  (xygit-check-file-names repo (list path))
-  (let ((file (xygit-repo-file-name repo path)))
-    (when (and (not (eq (xygit-repo-kind repo) :remote))
-	       (not (file-exist-p file)))
-      (plain-error "ファイルがありません: ~A" path))
-    (find-file file)
-    (let ((count (xygit-count-conflicts)))
-      (if (zerop count)
-	  (message "競合の印はありません")
-	(progn
-	  (xygit-conflict-mode t)
-	  (goto-char (point-min))
-	  (scan-buffer *xygit-conflict-start-regexp*)
-	  (message "競合が ~D 個あります。C-c ^ のあとに o こちら、t 相手、b 両方、n 次、p 前" count))))))
+  (xygit-visit-worktree repo path)
+  (let ((count (xygit-count-conflicts)))
+    (if (zerop count)
+	(message "競合の印はありません")
+      (progn
+	(xygit-conflict-mode t)
+	(goto-char (point-min))
+	(scan-buffer *xygit-conflict-start-regexp*)
+	(message "競合が ~D 個あります。C-c ^ のあとに o こちら、t 相手、b 両方、n 次、p 前" count)))))
 
 (defun xygit-next-conflict ()
   "次の競合へ移る。"
@@ -2507,7 +2695,8 @@ C-c ^ n / p で次・前の競合へ移り、C-c ^ o / t / b で、こちら・�
   s    ステージする            u    ステージから外す
   S    すべてステージする      U    すべて外す
   k    変更を捨てる            w    コミットのハッシュをコピー
-  e    競合を解決する
+  e    競合を解決する          o    今のファイルを開く
+  (コミットの画面の RET は、ファイルのその時点の版を開く)
   (差分の中で行を選んで s / u / k を押すと、その行だけ)
 
 移動
@@ -2850,6 +3039,8 @@ C-c ^ n / p で次・前の競合へ移り、C-c ^ o / t / b で、こちら・�
 
 (defun xygit-buffer-path (repo)
   "カレントバッファのファイルの、REPO のルートからのパスを返す。"
+  (when xygit-blob
+    (return-from xygit-buffer-path (third xygit-blob)))
   (let ((name (or (buffer-persistent-file-name) (plain-error "ファイルのバッファではありません")))
 	(root (xygit-repo-file-name repo "")))
     (unless (and (> (length name) (length root))
@@ -2867,8 +3058,9 @@ C-c ^ n / p で次・前の競合へ移り、C-c ^ o / t / b で、こちら・�
 (defun xygit-diff-menu ()
   (interactive)
   (let ((repo xygit-repo))
-    (flet ((show (title args)
-	     (xygit-show repo :diff "xygit-diff" #'(lambda () (xygit-load-diff repo title args)))))
+    (flet ((show (title args &optional refs)
+	     (xygit-show repo :diff "xygit-diff"
+			 #'(lambda () (xygit-load-diff repo title args refs)))))
       (xygit-menu "差分"
 		  (list (list #\d "作業ツリーと HEAD" #'(lambda () (show "差分: 作業ツリーと HEAD" '("HEAD"))))
 			(list #\u "ステージしていない変更" #'(lambda () (show "差分: ステージしていない変更" nil)))
@@ -2878,7 +3070,7 @@ C-c ^ n / p で次・前の競合へ移り、C-c ^ o / t / b で、こちら・�
 				  (let* ((refs '("refs/heads" "refs/remotes" "refs/tags"))
 					 (from (xygit-read-ref "From: " repo refs))
 					 (to (xygit-read-ref "To: " repo refs "HEAD")))
-				    (show (format nil "差分: ~A から ~A" from to) (list from to))))))))))
+				    (show (format nil "差分: ~A から ~A" from to) (list from to) (list from to))))))))))
 
 ;;; ブランチ
 

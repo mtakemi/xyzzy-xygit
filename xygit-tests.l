@@ -1211,6 +1211,136 @@ m
 2
 1" "M  a"))
 
+;;; ファイルの過去の版
+
+(defun xygit-tests--blob ()
+  "過去の版のバッファの (名前のハッシュより前 内容 行 読み取り専用か ファイル名)。"
+  (let ((name (buffer-name (selected-buffer))))
+    (list (subseq name 0 (or (string-match " ([0-9a-f]+)$" name) 0))
+	  (buffer-substring (point-min) (point-max))
+	  (current-line-number) buffer-read-only (get-buffer-file-name))))
+
+(deftest xygit-visit-old-version ()
+  "コミットの画面の RET は、その時点の版を開く。消した行では前の版。o は今のファイル"
+  (with-xygit-tests-repo ()
+    (create-directory (xygit-tests--path "d"))
+    (xygit-tests--commit "1" '("d/a.l" "1\nold\n3\n"))
+    (xygit-tests--commit "2" '("d/a.l" "0\n1\nnew\n3\n"))
+    (xygit-tests--commit "3" '("d/a.l" "latest\n"))
+    (xygit-tests--open)
+    (flet ((visit (string fn)
+	     (ed::xygit-show-commit (ed::xygit-find-repo) "HEAD^")
+	     (xygit-tests--goto string)
+	     (funcall fn)))
+      (visit "+new" 'ed::xygit-visit)
+      (let ((new (xygit-tests--blob)) (mode buffer-mode) (buffer (selected-buffer)))
+	(visit "+new" 'ed::xygit-visit)
+	(let ((same (eq buffer (selected-buffer))))
+	  (visit "-old" 'ed::xygit-visit)
+	  (let ((old (xygit-tests--blob)))
+	    (visit "d/a.l" 'ed::xygit-visit)
+	    (let ((entry (third (xygit-tests--blob))))
+	      (visit "+new" 'ed::xygit-visit-file)
+	      (list new mode same old entry
+		    (list (file-namestring (get-buffer-file-name))
+			  (buffer-substring (point-min) (point-max))))))))))
+  => (("a.l" "0
+1
+new
+3
+" 3 t nil) ed::lisp-mode t ("a.l" "1
+old
+3
+" 2 t nil) 3 ("a.l" "latest
+")))
+
+(deftest xygit-visit-deleted-and-renamed ()
+  "消したファイルは、消す前の版を開く。名前を変えたファイルの消した行では、元の名前の版を開く"
+  (with-xygit-tests-repo ()
+    (xygit-tests--commit "1" '("gone" "bye\n") (list "日本 1" (xygit-tests--numbers 1 20)))
+    (delete-file (xygit-tests--path "gone"))
+    (xygit-tests--git "mv" "日本 1" "日本 2")
+    (xygit-tests--commit "2" (list "日本 2" (xygit-tests--numbers 1 20 '(5 "five\n"))))
+    (xygit-tests--open)
+    (flet ((visit (string)
+	     (ed::xygit-show-commit (ed::xygit-find-repo) "HEAD")
+	     (xygit-tests--goto string)
+	     (ed::xygit-visit)
+	     (let ((b (xygit-tests--blob)))
+	       (list (first b) (third b)))))
+      (list (visit "gone") (visit "-bye") (visit "-5") (visit "+five"))))
+  => (("gone" 1) ("gone" 1) ("日本 1" 5) ("日本 2" 5)))
+
+(deftest xygit-visit-old-version-of-diff-and-stash ()
+  "2 つのコミットの差分とスタッシュでは、その版を開く。作業ツリーとの差分では、今のファイルを開く"
+  (with-xygit-tests-repo (:keys '(#\r #\d) :ref '("main~1" "main~0"))
+    (xygit-tests--commit "1" '("a" "one\n"))
+    (xygit-tests--commit "2" '("a" "two\n"))
+    (xygit-tests--write "a" "stashed\n")
+    (xygit-tests--git "stash" "-q")
+    (xygit-tests--write "a" "now\n")
+    (xygit-tests--open)
+    (let ((status (selected-buffer)))
+      (flet ((visit (string)
+	       (xygit-tests--goto string)
+	       (ed::xygit-visit)
+	       (prog1 (list (buffer-substring (point-min) (point-max))
+			    (and (get-buffer-file-name) t))
+		 (set-buffer status))))
+	(ed::xygit-diff-menu)
+	(let ((range (visit "+two")))
+	  (xygit-tests--goto "stash@{0}")
+	  (ed::xygit-visit)
+	  (let ((stash (visit "+stashed")))
+	    (ed::xygit-diff-menu)
+	    (list range stash (visit "+now")))))))
+  => (("two
+" nil) ("stashed
+" nil) ("now
+" t)))
+
+(deftest xygit-find-file-revision ()
+  "開いているファイルの過去の版を開く。文字コードと改行コードは、その版に合わせる"
+  (with-xygit-tests-repo ()
+    (xygit-tests--write "a" "日本語\r\n二行目\r\n" *encoding-sjis*)
+    (xygit-tests--git "add" "a")
+    (xygit-tests--git "commit" "-q" "-m" "1")
+    (xygit-tests--commit "2" '("a" "日本語\nUTF-8\n"))
+    (find-file (xygit-tests--path "a"))
+    (goto-line 2)
+    (xygit-find-file-revision "HEAD^")
+    (let ((old (xygit-tests--blob)) (blob (selected-buffer)))
+      ;; 過去の版のバッファからも、ほかの版と今のファイルを開ける
+      (xygit-find-file-revision "main")
+      (let ((new (second (xygit-tests--blob))))
+	(set-buffer blob)
+	(let ((missing (xygit-tests--error #'(lambda () (xygit-find-file-revision "nothing")))))
+	  (ed::xygit-visit-file)
+	  (let ((file (file-namestring (get-buffer-file-name))))
+	    (set-buffer blob)
+	    (ed::xygit-quit-blob)
+	    (list old new missing file (deleted-buffer-p blob)))))))
+  => (("a" "日本語
+二行目
+" 2 t nil) "日本語
+UTF-8
+" "コミットが見つかりません: nothing" "a" t))
+
+(deftest xygit-blob-missing ()
+  "その版にないファイルは、エラーにしてバッファを残さない"
+  (with-xygit-tests-repo ()
+    (create-directory (xygit-tests--path "d"))
+    (xygit-tests--commit "1" '("a" "a\n") '("d/b" "b\n"))
+    (xygit-tests--commit "2" '("new" "n\n"))
+    (let ((repo (ed::make-xygit-repo :kind :local :root *xygit-tests-dir*))
+	  (count (length (buffer-list))))
+      (list (and (string-match "このファイルがありません"
+			       (xygit-tests--error #'(lambda () (ed::xygit-find-blob repo "HEAD^" "new")))) t)
+	    (and (string-match "このファイルがありません"
+			       (xygit-tests--error #'(lambda () (ed::xygit-find-blob repo "HEAD" "d")))) t)
+	    (- (length (buffer-list)) count))))
+  => (t t 0))
+
 ;;; ログとコミットの表示
 
 (deftest xygit-log-and-commit-view ()
