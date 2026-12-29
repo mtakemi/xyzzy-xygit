@@ -1,7 +1,7 @@
 ; -*- Mode: Lisp; Encoding: utf-8 -*-
 ; NetInstaller (xyzzy 0.2.2.300 以降に同梱) 用のパッケージの一覧。UTF-8 で保存すること。
 ; 公開するときは、"version" と "time" (universal-time) を上げる。time が増えると更新と判定される。
-; "file"、"src"、"sha256" は CI が加えるので、書かない。手順は README.md。
+; "file"、"src"、"sha256" は CI が加えるので、書かない。手順は DEVELOPMENT.md。
 ; ファイルを増やしたら "install-files" と、コンパイルするものは ni-install.l にも加える。
 ; インストール先の xyzzy-extensions は、前の版から更新できるように変えない。
 ("name" . "mtakemi/xyzzy-xygit")
