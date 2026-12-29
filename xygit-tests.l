@@ -864,6 +864,216 @@ topic" "renamed" "renamed" "renamed"))
 1" "topic
 "))
 
+;;; 競合の解決
+
+(defun xygit-tests--conflict ()
+  "a (両方が変更)、b (こちらが変更、相手が削除)、c (こちらが削除、相手が変更) が競合した状態にする。
+a には、競合していない相手の変更もある。"
+  (xygit-tests--commit "1" (list "a" (xygit-tests--numbers 1 20)) '("b" "b\n") '("c" "c\n"))
+  (xygit-tests--git "checkout" "-q" "-b" "topic")
+  (delete-file (xygit-tests--path "b"))
+  (xygit-tests--commit "topic の件名" '("c" "topic\n")
+		       (list "a" (xygit-tests--numbers 1 20 '(3 "topic\n") '(18 "t18\n"))))
+  (xygit-tests--git "checkout" "-q" "main")
+  (delete-file (xygit-tests--path "c"))
+  (xygit-tests--commit "main の件名" '("b" "main\n")
+		       (list "a" (xygit-tests--numbers 1 20 '(3 "main\n"))))
+  (handler-case (xygit-tests--git "merge" "topic") (error () nil)))
+
+(deftest xygit-adopt-ours ()
+  "見出しの上で、すべてを「こちら」にする。こちらで削除したファイルは削除する"
+  (with-xygit-tests-repo (:keys '(#\o))
+    (xygit-tests--conflict)
+    (xygit-tests--open)
+    (xygit-tests--goto "競合しているファイル")
+    (ed::xygit-conflict-menu)
+    (list (string= (xygit-tests--read "a") (xygit-tests--numbers 1 20 '(3 "main\n")))
+	  (xygit-tests--read "b")
+	  (file-exist-p (xygit-tests--path "c"))
+	  (xygit-tests--git "ls-files" "-u")
+	  (xygit-tests--git "status" "--short")))
+  => (t "main
+" nil "" ""))
+
+(deftest xygit-adopt-theirs ()
+  "カーソルのところのファイルだけを「相手」にする"
+  (with-xygit-tests-repo (:keys '(#\t #\t))
+    (xygit-tests--conflict)
+    (xygit-tests--open)
+    (xygit-tests--goto "競合 a")
+    (ed::xygit-conflict-menu)
+    (let ((status (xygit-tests--git "status" "--short")))
+      (xygit-tests--goto "(相手が削除) b")
+      (ed::xygit-conflict-menu)
+      (list (string= (xygit-tests--read "a")
+		     (xygit-tests--numbers 1 20 '(3 "topic\n") '(18 "t18\n")))
+	    status (file-exist-p (xygit-tests--path "b"))
+	    (xygit-tests--git "status" "--short"))))
+  => (t "M  a
+UD b
+DU c" nil "M  a
+D  b
+DU c"))
+
+(deftest xygit-adopt-declined-or-modified ()
+  "確認で「いいえ」のときと、保存していない変更があるときは、何も変えない"
+  (with-xygit-tests-repo (:yes nil :keys '(#\o #\o))
+    (xygit-tests--conflict)
+    (let ((before (xygit-tests--read "a")))
+      (xygit-tests--open)
+      (xygit-tests--goto "競合 a")
+      (let ((declined (handler-case (ed::xygit-conflict-menu) (quit () :quit)))
+	    (status (selected-buffer)))
+	(find-file (xygit-tests--path "a"))
+	(insert "x")
+	(set-buffer status)
+	(list declined
+	      (handler-case (ed::xygit-conflict-menu) (error () :error))
+	      (handler-case (ed::xygit-stage) (error () :error))
+	      (string= before (xygit-tests--read "a"))
+	      (xygit-tests--git "status" "--short" "a")))))
+  => (:quit :error :error t "UU a"))
+
+(deftest xygit-conflict-sides ()
+  "リベースでは、移す先が「こちら」、自分のコミットが「相手」になる"
+  (with-xygit-tests-repo ()
+    (xygit-tests--conflict)
+    (flet ((sides ()
+	     (mapcar #'(lambda (s) (substitute-string s "[0-9a-f]\\{7,\\} " ""))
+		     (ed::xygit-conflict-sides
+		      (ed::make-xygit-repo :kind :local :root *xygit-tests-dir*)))))
+      (let ((merge (sides)))
+	(xygit-tests--git "merge" "--abort")
+	(xygit-tests--git "checkout" "-q" "topic")
+	(handler-case (xygit-tests--git "rebase" "main") (error () nil))
+	(list merge (sides)))))
+  => (("main: main の件名" "topic の件名")
+      ("移す先: main の件名" "移しているコミット: topic の件名")))
+
+(deftest xygit-stage-warns-of-markers ()
+  "印が残っていれば警告し、なければ普通の確認をする"
+  (with-xygit-tests-repo ()
+    (let ((asked nil))
+      (with-fake-functions
+	  ((yes-or-no-p (fmt &rest args) (push (apply #'format nil fmt args) asked) nil))
+	(xygit-tests--conflict)
+	(xygit-tests--open)
+	(xygit-tests--goto "競合しているファイル")
+	(handler-case (ed::xygit-stage) (quit () nil))
+	(xygit-tests--write "a" "=======\n<<<<<<<<<< x\n")
+	(handler-case (ed::xygit-stage) (quit () nil)))
+      (list (and (string-match "印.*残っています" (second asked)) t)
+	    (and (string-match "\n  a$" (second asked)) t)
+	    (string-match "\n  b" (second asked))
+	    (and (string-match "解決したものとして" (first asked)) t)
+	    (xygit-tests--git "status" "--short" "a"))))
+  => (t t nil t "UU a"))
+
+(deftest xygit-stage-with-markers-when-confirmed ()
+  (with-xygit-tests-repo ()
+    (xygit-tests--conflict)
+    (xygit-tests--open)
+    (xygit-tests--goto "競合 a")
+    (ed::xygit-stage)
+    (xygit-tests--git "status" "--short" "a"))
+  => "M  a")
+
+(deftest xygit-discard-conflict ()
+  "競合しているファイルの上の k は、何も変えずに e を案内する"
+  (with-xygit-tests-repo ()
+    (xygit-tests--conflict)
+    (xygit-tests--open)
+    (xygit-tests--goto "競合 a")
+    (list (handler-case (ed::xygit-discard)
+	    (error (c) (and (string-match "e で解決" (format nil "~A" c)) t)))
+	  (xygit-tests--git "status" "--short" "a")))
+  => (t "UU a"))
+
+(deftest xygit-visit-conflict ()
+  "競合しているファイルを開くと、最初の競合へ移り、C-c ^ のキーが使える"
+  (with-xygit-tests-repo ()
+    (xygit-tests--conflict)
+    (xygit-tests--open)
+    (xygit-tests--goto "競合 a")
+    (ed::xygit-visit)
+    (let ((line (current-line-number)))
+      (list line ed::xygit-conflict-mode
+	    (lookup-keymap (car (minor-mode-map)) '(#\C-c #\^ #\o))
+	    (progn (ed::xygit-keep-theirs) (save-buffer)
+		   (string= (xygit-tests--read "a")
+			    (xygit-tests--numbers 1 20 '(3 "topic\n") '(18 "t18\n")))))))
+  => (3 t ed::xygit-keep-ours t))
+
+(defmacro xygit-tests--with-text ((text line) &body body)
+  "TEXT を入れたバッファの LINE 行目で BODY を実行し、(値 内容 行) を返す。"
+  `(save-excursion
+     (let ((buffer (create-new-buffer "*xygit-tests*")))
+       (unwind-protect
+	   (progn
+	     (set-buffer buffer)
+	     (insert ,text)
+	     (goto-line ,line)
+	     (let ((value (handler-case (progn ,@body) (error () :error))))
+	       (list value (buffer-substring (point-min) (point-max)) (current-line-number))))
+	 (set-buffer-modified-p nil buffer)
+	 (delete-buffer buffer)))))
+
+(defvar *xygit-tests-conflicts*
+  "1
+<<<<<<< HEAD
+a
+||||||| base
+o
+=======
+b
+>>>>>>> topic
+2
+<<<<<<< HEAD
+=======
+c
+>>>>>>> topic")
+
+(deftest xygit-keep ()
+  "こちら、相手、両方を残す。元の内容 (|||||||) は残さない。印の行の上でも使える"
+  (flet ((keep (side line)
+	   (second (xygit-tests--with-text (*xygit-tests-conflicts* line)
+		     (ed::xygit-keep side)))))
+    (let ((rest "2\n<<<<<<< HEAD\n=======\nc\n>>>>>>> topic")
+	  (first (subseq *xygit-tests-conflicts* 0 (string-match "2\n" *xygit-tests-conflicts*))))
+      (list (string= (keep :ours 2) (concat "1\na\n" rest))
+	    (string= (keep :theirs 5) (concat "1\nb\n" rest))
+	    (string= (keep :both 8) (concat "1\na\nb\n" rest))
+	    (string= (keep :ours 10) (concat first "2\n"))
+	    (string= (keep :theirs 13) (concat first "2\nc\n")))))
+  => (t t t t t))
+
+(deftest xygit-keep-outside ()
+  "競合の外、閉じていない競合、区切りが分からない競合では、何も変えない"
+  (flet ((unchanged (text line)
+	   (let ((r (xygit-tests--with-text (text line) (ed::xygit-keep :ours))))
+	     (and (eq (first r) :error) (string= (second r) text)))))
+    (list (unchanged *xygit-tests-conflicts* 1)
+	  (unchanged *xygit-tests-conflicts* 9)
+	  (unchanged "<<<<<<< a\nx\n=======\ny\n" 2)
+	  (unchanged "<<<<<<< a\nx\n<<<<<<< a\nx\n=======\ny\n>>>>>>> b\n" 2)
+	  (unchanged "<<<<<<< a\nT\n=======\nx\n=======\ny\n>>>>>>> b\n" 2)))
+  => (t t t t t))
+
+(deftest xygit-move-between-conflicts ()
+  "次・前の競合へ移る。端ではエラーにして、動かない。最後の値は、競合の数"
+  (first (xygit-tests--with-text (*xygit-tests-conflicts* 1)
+	   (flet ((move (fn)
+		    (list (handler-case (progn (funcall fn) t) (error () nil))
+			  (current-line-number))))
+	     (list (move 'ed::xygit-next-conflict)
+		   (move 'ed::xygit-next-conflict)
+		   (move 'ed::xygit-next-conflict)
+		   (progn (forward-line 1) (move 'ed::xygit-previous-conflict))
+		   (move 'ed::xygit-previous-conflict)
+		   (move 'ed::xygit-previous-conflict)
+		   (ed::xygit-count-conflicts)))))
+  => ((t 2) (t 10) (nil 10) (t 10) (t 2) (nil 2) 2))
+
 ;;; ログとコミットの表示
 
 (deftest xygit-log-and-commit-view ()

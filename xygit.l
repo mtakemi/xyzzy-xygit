@@ -30,7 +30,9 @@
 (export '(xygit-status magit-status xygit-log xygit-log-buffer-file xygit-dispatch xygit-cancel
 	  xygit-mode xygit-commit-mode *xygit-mode-hook* *xygit-commit-mode-hook*
 	  *xygit-git-program* *xygit-git-arguments* *xygit-log-count* *xygit-recent-count*
-	  *xygit-faces* *xygit-save-buffers* *xygit-mode-map* *xygit-commit-mode-map*))
+	  *xygit-faces* *xygit-save-buffers* *xygit-mode-map* *xygit-commit-mode-map*
+	  xygit-conflict-mode *xygit-conflict-mode-map* xygit-next-conflict xygit-previous-conflict
+	  xygit-keep-ours xygit-keep-theirs xygit-keep-both))
 
 ;;; 設定
 
@@ -264,7 +266,7 @@
 	  ;; ファイル名の * や [ をパターンとして扱わせない。stash などは、中でパターンを
 	  ;; 使うので付けられない
 	  (and (or (member "--pathspec-from-file=-" args :test #'equal)
-		   (member (car args) '("clean" "log") :test #'equal))
+		   (member (car args) '("clean" "log" "grep") :test #'equal))
 	       '("--literal-pathspecs"))
 	  *xygit-default-arguments* *xygit-git-arguments* args))
 
@@ -1687,7 +1689,7 @@ non-nil。選んだ範囲に変更がなければ nil を返す。"
 	       (#\SPC next-page) (#\C-h previous-page)
 	       (#\s xygit-stage) (#\S xygit-stage-all)
 	       (#\u xygit-unstage) (#\U xygit-unstage-all)
-	       (#\k xygit-discard)
+	       (#\k xygit-discard) (#\e xygit-conflict-menu)
 	       (#\c xygit-commit-menu) (#\b xygit-branch-menu) (#\d xygit-diff-menu)
 	       (#\l xygit-log-menu) (#\+ xygit-log-more)
 	       (#\P xygit-push-menu) (#\F xygit-pull-menu) (#\f xygit-fetch-menu)
@@ -1912,7 +1914,9 @@ non-nil。選んだ範囲に変更がなければ nil を返す。"
 	 (when (and (not (eq (xygit-repo-kind repo) :remote))
 		    (not (file-exist-p file)))
 	   (plain-error "ファイルがありません: ~A" path))
-	 (find-file file)
+	 (if (eq (xygit-item-area item) :unmerged)
+	     (xygit-visit-conflict repo path)
+	   (find-file file))
 	 (when line
 	   (goto-line line)))))))
 
@@ -2038,10 +2042,8 @@ non-nil。選んだ範囲に変更がなければ nil を返す。"
 	       (plain-error "ステージするものがありません"))
 	     (let ((unmerged (remove-if-not #'(lambda (e) (eq (xygit-entry-area e) :unmerged))
 					    entries)))
-	       (when (and unmerged
-			  (not (yes-or-no-p "競合を解決したものとしてステージします。よいですか?~%~{~%  ~A~}"
-					    (mapcar #'xygit-entry-path unmerged))))
-		 (quit)))
+	       (when unmerged
+		 (xygit-confirm-resolved repo unmerged)))
 	     (xygit-do repo (append '("add" "-A") *xygit-paths-options*)
 		       (xygit-paths-input (xygit-entry-paths entries))))))
     (xygit-finish repo)))
@@ -2090,6 +2092,270 @@ non-nil。選んだ範囲に変更がなければ nil を返す。"
 	(xygit-do xygit-repo '("rm" "--cached" "-r" "-q" "-f" "."))
       (xygit-do xygit-repo '("reset" "-q")))
     (xygit-finish xygit-repo)))
+
+;;; 競合の解決
+;;;
+;;; ファイルの全体を片方の内容にするのは、状態の画面の e (xygit-conflict-menu)。開いたファイル
+;;; の中で 1 つずつ選ぶのは、マイナーモード xygit-conflict-mode。
+;;; 「こちら」は git の ours (印の上側)、「相手」は theirs (下側)。リベースでは、移す先が
+;;; ours で、自分のコミットが theirs になるので、画面にはどのコミットかも出す。
+
+(defun xygit-conflict-sides (repo)
+  "競合している 2 つの側の説明を、(こちら 相手) で返す。"
+  (flet ((commit (ref)
+	   (or (xygit-output-line repo (list "log" "-1" "--format=%h %s" ref "--")) ref)))
+    (let ((name (find-if #'(lambda (x)
+			     (eql 0 (xygit-run repo (xygit-operation-arguments x))))
+			 (mapcar #'car *xygit-operations*)))
+	  (branch (xygit-output-line repo '("symbolic-ref" "--short" "-q" "HEAD"))))
+      (list (cond ((equal name "REBASE_HEAD")
+		   (concat "移す先: " (commit "HEAD")))
+		  (branch
+		   (concat branch ": " (commit "HEAD")))
+		  (t
+		   (commit "HEAD")))
+	    (cond ((null name)		; stash pop など
+		   "取り込もうとした変更")
+		  ((equal name "REBASE_HEAD")
+		   (concat "移しているコミット: " (commit name)))
+		  ((equal name "REVERT_HEAD")
+		   (concat "取り消したあと: " (commit name)))
+		  (t
+		   (commit name)))))))
+
+(defun xygit-conflict-menu ()
+  "カーソルのところの、競合しているファイルを解決する。"
+  (interactive)
+  (xygit-check-status)
+  (let* ((repo xygit-repo)
+	 (entries (or (xygit-selected-entries '(:unmerged))
+		      (plain-error "競合しているファイルのところで実行してください")))
+	 (sides (xygit-conflict-sides repo)))
+    (xygit-menu (format nil "競合の解決: ~A~@[ など ~D 個~]"
+			(xygit-display-path (xygit-entry-path (car entries)))
+			(and (cdr entries) (length entries)))
+		(list (list #\o (format nil "ファイル全体を「こちら」にする (~A)" (first sides))
+			    #'(lambda () (xygit-adopt repo entries :ours (first sides))))
+		      (list #\t (format nil "ファイル全体を「相手」にする (~A)" (second sides))
+			    #'(lambda () (xygit-adopt repo entries :theirs (second sides))))
+		      (list #\e "ファイルを開いて、1 つずつ選ぶ"
+			    #'(lambda ()
+				(when (cdr entries)
+				  (plain-error "ファイルを 1 つだけ選んでください"))
+				(xygit-visit-conflict repo (xygit-entry-path (car entries)))))))))
+
+(defun xygit-path-buffers (repo paths)
+  "REPO の PATHS を開いているバッファのリストを返す。"
+  (let ((names (mapcar #'(lambda (p) (xygit-repo-file-name repo p)) paths))
+	(test (if (eq (xygit-repo-kind repo) :local) #'string-equal #'string=)))
+    (remove-if-not #'(lambda (b) (member (buffer-persistent-file-name b) names :test test))
+		   (xygit-repo-buffers repo))))
+
+(defun xygit-adopt (repo entries side description)
+  "競合している ENTRIES を SIDE (:ours か :theirs) の内容にして、ステージする。その側で
+削除されていれば、ファイルを削除する。"
+  (let* ((codes (if (eq side :ours) '("UU" "AA" "UD" "AU") '("UU" "AA" "DU" "UA")))
+	 (label (if (eq side :ours) "こちら" "相手"))
+	 (kept nil)
+	 (removed nil))
+    (dolist (e entries)
+      (if (member (xygit-entry-code e) codes :test #'string=)
+	  (push (xygit-entry-path e) kept)
+	(push (xygit-entry-path e) removed)))
+    (setq kept (nreverse kept) removed (nreverse removed))
+    ;; 保存していない古い内容で、あとから上書きしてしまわないようにする
+    (let ((modified (find-if #'buffer-modified-p
+			     (xygit-path-buffers repo (append kept removed)))))
+      (when modified
+	(plain-error "保存していない変更があります。保存するか、閉じてください: ~A"
+		     (buffer-name modified))))
+    (unless (yes-or-no-p "「~A」(~A) を採用して、ステージしますか?~%競合していないところも含めて、ファイル全体が置き換わります。~@[~%~%置き換えるファイル:~{~%  ~A~}~]~@[~%~%「~A」にはないので、削除するファイル:~{~%  ~A~}~]"
+			 label description
+			 (xygit-abbreviated-paths kept)
+			 (and removed label) (xygit-abbreviated-paths removed))
+      (quit))
+    (when kept
+      (xygit-do repo (append (list "checkout" "-q" (if (eq side :ours) "--ours" "--theirs"))
+			     *xygit-paths-options*)
+		(xygit-paths-input kept))
+      (xygit-do repo (append '("add" "-A") *xygit-paths-options*)
+		(xygit-paths-input kept)))
+    (when removed
+      (xygit-do repo (append '("rm" "-q") *xygit-paths-options*)
+		(xygit-paths-input removed)))
+    ;; リモートのファイルは、xygit-revert-buffers では読み直さない
+    (when (eq (xygit-repo-kind repo) :remote)
+      (dolist (b (xygit-path-buffers repo kept))
+	(save-excursion
+	  (set-buffer b)
+	  (ignore-errors (revert-buffer)))))
+    (xygit-finish repo)
+    (message "~D 個のファイルを「~A」の内容にして、ステージしました" (length entries) label)))
+
+(defun xygit-abbreviated-paths (paths)
+  "確認の画面に出す PATHS。多ければ、残りを ... にする。"
+  (let ((names (mapcar #'xygit-display-path paths)))
+    (if (> (length names) 10)
+	(append (subseq names 0 10) '("..."))
+      names)))
+
+(defun xygit-paths-with-markers (repo paths)
+  "PATHS のうち、作業ツリーのファイルに競合の印が残っているもののリストを返す。"
+  (let ((args '("grep" "-l" "-z" "-I" "-G"
+		"-e" "^<<<<<<< " "-e" "^||||||| " "-e" "^>>>>>>> " "--"))
+	(names (format nil "~{~A ~}" paths)))
+    (multiple-value-bind (code out err)
+	;; git grep は、名前を標準入力から読めない。コマンドラインに書けなければ、全体を探す
+	(xygit-run repo (if (and (< (length names) 8000)
+				 (si:shift-jis-string-p names))
+			    (append args paths)
+			  args))
+      (case code
+	(0 (let ((found (split-string (xygit-decode out) (code-char 0))))
+	     (remove-if-not #'(lambda (p) (member p found :test #'string=)) paths)))
+	(1 nil)
+	(t (error "競合の印を調べられませんでした~%~A" (xygit-error-text err)))))))
+
+(defun xygit-confirm-resolved (repo entries)
+  "競合している ENTRIES を、解決したものとしてステージしてよいかを確認する。"
+  (let* ((paths (mapcar #'xygit-entry-path entries))
+	 (modified (find-if #'buffer-modified-p (xygit-path-buffers repo paths))))
+    (when modified
+      (plain-error "保存していない変更があります。先に保存してください: ~A" (buffer-name modified)))
+    (let ((left (xygit-paths-with-markers repo paths)))
+      (unless (if left
+		  (yes-or-no-p "競合の印 (<<<<<<< や >>>>>>>) が残っています。~%このままステージしますか?~%~{~%  ~A~}"
+			       (xygit-abbreviated-paths left))
+		(yes-or-no-p "競合を解決したものとしてステージします。よいですか?~%~{~%  ~A~}"
+			     (xygit-abbreviated-paths paths)))
+	(quit)))))
+
+;;; ファイルの中の競合
+
+(defvar *xygit-conflict-start-regexp* (compile-regexp "^<<<<<<<\\( \\|$\\)"))
+(defvar *xygit-conflict-marker-regexp*
+  (compile-regexp "^\\(<<<<<<<\\||||||||\\|=======\\|>>>>>>>\\)\\( \\|$\\)"))
+
+(defvar-local xygit-conflict-mode nil)
+
+(defvar *xygit-conflict-mode-map* nil)
+(unless *xygit-conflict-mode-map*
+  (setq *xygit-conflict-mode-map* (make-sparse-keymap))
+  (dolist (x '((#\n xygit-next-conflict) (#\p xygit-previous-conflict)
+	       (#\o xygit-keep-ours) (#\t xygit-keep-theirs) (#\b xygit-keep-both)))
+    (define-key *xygit-conflict-mode-map* (list #\C-c #\^ (first x)) (second x))))
+
+(defun xygit-conflict-mode (&optional (arg nil sv))
+  "ファイルの中の競合を 1 つずつ解決するマイナーモード。
+C-c ^ n / p で次・前の競合へ移り、C-c ^ o / t / b で、こちら・相手・両方を残す。"
+  (interactive "p")
+  (toggle-mode 'xygit-conflict-mode arg sv)
+  (if xygit-conflict-mode
+      (set-minor-mode-map *xygit-conflict-mode-map*)
+    (unset-minor-mode-map *xygit-conflict-mode-map*))
+  (update-mode-line t))
+
+(pushnew '(xygit-conflict-mode . "Conflict") *minor-mode-alist* :key #'car)
+
+(defun xygit-count-conflicts ()
+  (save-excursion
+    (goto-char (point-min))
+    (let ((count 0))
+      (while (scan-buffer *xygit-conflict-start-regexp* :no-dup (plusp count))
+	(incf count))
+      count)))
+
+(defun xygit-visit-conflict (repo path)
+  "競合しているファイル PATH を開いて、最初の競合へ移る。"
+  (xygit-check-file-names repo (list path))
+  (let ((file (xygit-repo-file-name repo path)))
+    (when (and (not (eq (xygit-repo-kind repo) :remote))
+	       (not (file-exist-p file)))
+      (plain-error "ファイルがありません: ~A" path))
+    (find-file file)
+    (let ((count (xygit-count-conflicts)))
+      (if (zerop count)
+	  (message "競合の印はありません")
+	(progn
+	  (xygit-conflict-mode t)
+	  (goto-char (point-min))
+	  (scan-buffer *xygit-conflict-start-regexp*)
+	  (message "競合が ~D 個あります。C-c ^ のあとに o こちら、t 相手、b 両方、n 次、p 前" count))))))
+
+(defun xygit-next-conflict ()
+  "次の競合へ移る。"
+  (interactive)
+  (unless (scan-buffer *xygit-conflict-start-regexp* :no-dup t)
+    (plain-error "この先に競合はありません")))
+
+(defun xygit-previous-conflict ()
+  "前の競合へ移る。競合の中なら、その先頭へ移る。"
+  (interactive)
+  (unless (scan-buffer *xygit-conflict-start-regexp* :reverse t :no-dup t)
+    (plain-error "この前に競合はありません")))
+
+(defun xygit-conflict-at-point ()
+  "カーソルのところの競合の位置を (始め こちらの始め こちらの終わり 相手の始め 相手の終わり
+終わり) で返す。競合の中でなければ nil。"
+  (save-excursion
+    (let ((opoint (progn (goto-bol) (point)))
+	  start ours ours-end theirs ambiguous)
+      (unless (or (looking-at *xygit-conflict-start-regexp*)
+		  (scan-buffer *xygit-conflict-start-regexp* :reverse t :no-dup t))
+	(return-from xygit-conflict-at-point nil))
+      (setq start (point))
+      (while (and (forward-line 1)
+		  (scan-buffer *xygit-conflict-marker-regexp*))
+	(let ((bol (point))
+	      (c (char-after (point)))
+	      (next (save-excursion
+		      (if (forward-line 1) (point) (point-max)))))
+	  (unless ours
+	    (setq ours (save-excursion (goto-char start) (forward-line 1) (point))))
+	  (case c
+	    (#\< (return nil))
+	    (#\| (unless (or ours-end theirs)
+		   (setq ours-end bol)))
+	    (#\= (if theirs
+		     (setq ambiguous t)
+		   (setq ours-end (or ours-end bol)
+			 theirs next)))
+	    (#\> (when (or (null theirs) (> opoint bol))
+		   (return nil))
+	     ;; ファイルの内容にも同じ行があると、どれが区切りか分からない
+	     (when ambiguous
+	       (plain-error "======= の行が 2 つ以上あります。手で直してください"))
+	     (return (list start ours ours-end theirs bol next)))))))))
+
+(defun xygit-keep (side)
+  (multiple-value-bind (start ours ours-end theirs theirs-end end)
+      (values-list (or (xygit-conflict-at-point)
+		       (plain-error "競合 (<<<<<<< から >>>>>>> まで) の中で実行してください")))
+    (let ((text (concat (if (member side '(:ours :both)) (buffer-substring ours ours-end) "")
+			(if (member side '(:theirs :both)) (buffer-substring theirs theirs-end) ""))))
+      (delete-region start end)
+      (goto-char start)
+      (insert text)
+      (goto-char start)
+      (let ((count (xygit-count-conflicts)))
+	(if (zerop count)
+	    (message "競合はなくなりました。保存してから、xygit の画面で s を押してください")
+	  (message "残りの競合は ~D 個です" count))))))
+
+(defun xygit-keep-ours ()
+  "カーソルのところの競合で、こちら (上側) を残す。"
+  (interactive "*")
+  (xygit-keep :ours))
+
+(defun xygit-keep-theirs ()
+  "カーソルのところの競合で、相手 (下側) を残す。"
+  (interactive "*")
+  (xygit-keep :theirs))
+
+(defun xygit-keep-both ()
+  "カーソルのところの競合で、両方を、こちら、相手の順に残す。"
+  (interactive "*")
+  (xygit-keep :both))
 
 ;;; 変更を捨てる
 
@@ -2142,6 +2408,9 @@ non-nil。選んだ範囲に変更がなければ nil を返す。"
 	      (and item (eq (xygit-item-area item) :staged))
 	      (and item (eq (xygit-item-value item) :staged)))
       (error "ステージした変更は、u でステージから外してから捨ててください"))
+    (when (and item (or (eq (xygit-item-area item) :unmerged)
+			(eq (xygit-item-value item) :unmerged)))
+      (plain-error "競合しているファイルは、e で解決してください"))
     (cond ((and item (eq (xygit-item-type item) :stash))
 	   (xygit-stash-drop (xygit-item-value item)))
 	  (hunk
@@ -2238,6 +2507,7 @@ non-nil。選んだ範囲に変更がなければ nil を返す。"
   s    ステージする            u    ステージから外す
   S    すべてステージする      U    すべて外す
   k    変更を捨てる            w    コミットのハッシュをコピー
+  e    競合を解決する
   (差分の中で行を選んで s / u / k を押すと、その行だけ)
 
 移動
