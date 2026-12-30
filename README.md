@@ -1,10 +1,12 @@
 # xygit
 
+> **xyzzy の派生版 [mtakemi/xyzzy](https://github.com/mtakemi/xyzzy)（0.2.2.300 以降）が必要です。** オリジナルの 0.2.2.235 では動きません。派生版は[こちらからダウンロード](https://github.com/mtakemi/xyzzy/releases)できます。
+
 xyzzy で Git を操作する画面です。Emacs の [Magit](https://magit.vc/) を参考にして作りました。画面の構成とキー操作は Magit に合わせていますが、Magit のコードは使わず、新しく書いています。Magit のすべての機能があるわけではありません。
 
 ## 必要なもの
 
-- xyzzy の[派生版](https://github.com/mtakemi/xyzzy)（0.2.2.300 以降）。オリジナルの 0.2.2.235 では動きません。
+- xyzzy の[派生版](https://github.com/mtakemi/xyzzy)（0.2.2.300 以降）。
 - リモート（`/ssh:`・`/docker:` など）と WSL のリポジトリを使うときは、拡張の [tramp](https://github.com/mtakemi/xyzzy-tramp)。その接続を通して git を動かします。手元のリポジトリだけなら要りません。
 - git 2.26 以降（`--pathspec-from-file` を使います）。リモートや WSL のリポジトリでは、その中の git を使います。
 
