@@ -1555,6 +1555,214 @@ UTF-8
 	      (reverse (mapcar #'second asked))))))
   => ("bad" "good" "good" "good" nil "ssh1" "ssh2" "other" (t t t t nil)))
 
+;;; 作成とクローン
+
+(defmacro with-xygit-tests-directory ((&rest options) &body body)
+  "with-xygit-tests-repo の外に、リポジトリでない一時ディレクトリ dir を用意する。
+read-directory-name には、dirs のリストを順に答え、渡された初期値を defaults に入れる。"
+  `(with-xygit-tests-repo ,options
+     (let ((dir (string-right-trim "/" (make-temp-file-name nil nil nil t)))
+	   (dirs nil) (defaults nil))
+       (unwind-protect
+	   (with-fake-functions
+	       ((read-directory-name (prompt &key default)
+		  (push default defaults)
+		  (or (pop dirs) default)))
+	     ,@body)
+	 (set-buffer (find-buffer "*scratch*"))
+	 (xygit-tests--delete-tree dir)))))
+
+(defun xygit-tests--open-directory (dir)
+  (set-buffer (create-new-buffer "*xygit-tests*"))
+  (set-default-directory dir))
+
+(defun xygit-tests--same-root (dir)
+  "いまの画面が、DIR のリポジトリの状態なら t。"
+  (and (eq ed::xygit-view :status)
+       (string-equal (ed::xygit-repo-root ed::xygit-repo) (map-backslash-to-slash dir))))
+
+(deftest xygit-status-offers-init ()
+  "リポジトリでないところで xygit-status を実行すると、確認してから作る"
+  (with-xygit-tests-directory ()
+    (xygit-tests--open-directory dir)
+    (let ((declined (with-fake-functions ((yes-or-no-p (&rest args) nil))
+		      (list (handler-case (progn (xygit-status) :opened) (quit () :quit))
+			    (file-exist-p (concat dir "/.git"))))))
+      (xygit-status)
+      (list declined
+	    (xygit-tests--same-root dir)
+	    (file-exist-p (concat dir "/.git/HEAD"))
+	    (and (ed::xygit-repo-git-dir ed::xygit-repo) t)
+	    (and (string-match "まだコミットがありません" (xygit-tests--view)) t))))
+  => ((:quit nil) t t t t))
+
+(deftest xygit-status-broken-git-file ()
+  ".git が壊れているときは、作るかを聞かずにエラーにする"
+  (with-xygit-tests-directory ()
+    (ed::xygit-write-bytes (concat dir "/.git") "gitdir: nowhere\n")
+    (xygit-tests--open-directory dir)
+    (handler-case (progn (xygit-status) :opened) (error () :error)))
+  => :error)
+
+(deftest xygit-init ()
+  (with-xygit-tests-directory ()
+    (create-directory (concat dir "/new dir"))
+    (setq dirs (list (concat dir "/new dir")))
+    (xygit-tests--open-directory dir)
+    (xygit-init)
+    (list (xygit-tests--same-root (concat dir "/new dir"))
+	  (string-equal (car defaults) (concat dir "/"))
+	  (file-exist-p (concat dir "/.git"))
+	  ;; もう一度作ろうとしたとき
+	  (progn (setq dirs (list (concat dir "/new dir")))
+		 (and (string-match "すでに Git のリポジトリです" (xygit-tests--error #'xygit-init)) t))
+	  (progn (setq dirs (list (concat dir "/none")))
+		 (and (string-match "フォルダがありません" (xygit-tests--error #'xygit-init)) t))))
+  => (t t nil t t))
+
+(deftest xygit-init-inside-repository ()
+  "ほかのリポジトリの中では確認し、.git の中には作らない"
+  (with-xygit-tests-directory ()
+    (create-directory (xygit-tests--path "sub"))
+    (xygit-tests--open-directory *xygit-tests-dir*)
+    (flet ((init (name)
+	     (setq dirs (list (xygit-tests--path name)))
+	     (handler-case (progn (xygit-init) :created) (quit () :quit) (error () :error))))
+      (list (with-fake-functions ((yes-or-no-p (&rest args) nil)) (init "sub"))
+	    (file-exist-p (xygit-tests--path "sub/.git"))
+	    (init ".git")
+	    (init "sub")
+	    (file-exist-p (xygit-tests--path "sub/.git/HEAD")))))
+  => (:quit nil :error :created t))
+
+(deftest xygit-url-name ()
+  (mapcar #'ed::xygit-url-name
+	  '("https://example.com/a/repo.git" "https://example.com/a/repo/" "git@example.com:a/repo.git"
+	    "host:repo" "C:/a/repo/.git" "C:\\a\\repo" "/srv/repo.git/"))
+  => ("repo" "repo" "repo" "repo" "repo" "repo" "repo"))
+
+(deftest xygit-check-url ()
+  "オプションになるもの、パスワードを含むもの、相対パスは断る"
+  (mapcar #'(lambda (url) (handler-case (ed::xygit-check-url url) (error () :error)))
+	  '(" https://me@example.com:8443/a/b.git " "ssh://git@example.com:22/a@b" "git@example.com:a/b"
+	    "C:/a b/c" "//server/share/a" "\\\\server\\share"
+	    "" "--upload-pack=x" "https://me:pw@example.com/a" "https://me:p@w@example.com/a"
+	    "a/b" "../a" "https://x/a\nb"))
+  => ("https://me@example.com:8443/a/b.git" "ssh://git@example.com:22/a@b" "git@example.com:a/b"
+      "C:/a b/c" "//server/share/a" "\\\\server\\share"
+      :error :error :error :error :error :error :error))
+
+(deftest xygit-check-directory-name ()
+  (mapcar #'(lambda (name) (handler-case (ed::xygit-check-directory-name name) (error () :error)))
+	  '("a b" ".github" "日本語" "" "." ".." ".git" "a/b" "a\\b" "c:x" "a?" "a."))
+  => ("a b" ".github" "日本語" :error :error :error :error :error :error :error :error :error))
+
+(deftest xygit-clone ()
+  "クローンし、終わったら RET で状態の画面を開く"
+  (with-xygit-tests-directory (:read '("my copy"))
+    (xygit-tests--commit "1" '("a" "a\n"))
+    (xygit-tests--open)
+    (setq dirs (list dir))
+    ;; bundle なら、Wine でもクローンできる (フォルダからだと、git が sh を使う)
+    (xygit-tests--git "bundle" "create" "-q" ".git/r.bundle" "HEAD" "main")
+    (xygit-clone (xygit-tests--path ".git/r.bundle"))
+    (let* ((buffer (selected-buffer))
+	   (running (and (string-match "クローンしています" (xygit-tests--view)) t))
+	   (early (handler-case (progn (ed::xygit-clone-visit) :opened) (error () :error))))
+      (xygit-tests--wait)
+      (set-buffer buffer)
+      (let ((done (and (string-match "終わりました" (xygit-tests--view)) t)))
+	(ed::xygit-clone-visit)
+	(list running early done
+	      (deleted-buffer-p buffer)
+	      (xygit-tests--same-root (concat dir "/my copy"))
+	      (file-exist-p (concat dir "/my copy/a"))
+	      ;; 初期値は、いまのリポジトリの隣
+	      (string-equal (car defaults) (directory-namestring *xygit-tests-dir*))))))
+  => (t :error t t t t t))
+
+(deftest xygit-clone-failure ()
+  "失敗したら理由を表示し、すでにあるフォルダには触らない"
+  (with-xygit-tests-directory (:read '("used"))
+    (xygit-tests--commit "1" '("a" "a\n"))
+    (create-directory (concat dir "/used"))
+    (ed::xygit-write-bytes (concat dir "/used/keep") "k\n")
+    (xygit-tests--open)
+    (setq dirs (list dir))
+    (xygit-clone *xygit-tests-dir*)
+    (let ((buffer (selected-buffer)))
+      (xygit-tests--wait)
+      (set-buffer buffer)
+      (list (and (string-match "失敗しました" (xygit-tests--view)) t)
+	    (and (string-match "already exists" (xygit-tests--view)) t)
+	    ed::xygit-repo
+	    (ed::xygit-read-bytes (concat dir "/used/keep"))
+	    (progn (ed::xygit-clone-quit) (deleted-buffer-p buffer)))))
+  => (t t nil "k\n" t))
+
+(defmacro with-xygit-tests-clone-job (&body body)
+  "git を実行せずに xygit-clone を呼ぶ。job に、作られた xygit-job を入れる。"
+  `(let ((ed::*xygit-running* nil))
+     (with-fake-functions
+	 ((ed::xygit-start-local (job text) nil)
+	  (ed::xygit-schedule-poll () nil))
+       (xygit-clone "https://example.com/a/r.git")
+       (let ((job (car ed::*xygit-running*)))
+	 ,@body))))
+
+(deftest xygit-clone-hide-and-cancel ()
+  "動いている間の q は隠すだけ。中止したら、残ったフォルダを知らせるが、消さない"
+  (with-xygit-tests-directory (:read '("r"))
+    (xygit-tests--open)
+    (setq dirs (list dir))
+    (with-xygit-tests-clone-job
+      (let ((buffer (selected-buffer)) hidden)
+	(ed::xygit-clone-quit)
+	(setq hidden (list (eq (selected-buffer) buffer) (deleted-buffer-p buffer)))
+	(create-directory (concat dir "/r"))
+	(setf (ed::xygit-job-cancelled job) 0)
+	(ed::xygit-finish-job job 1 "")
+	(set-buffer buffer)
+	(list hidden (ed::xygit-job-args job)
+	      (and (string-match "中止しました.*残っています" (xygit-tests--view)) t)
+	      (file-directory-p (concat dir "/r"))))))
+  => ((nil nil) ("clone" "--" "https://example.com/a/r.git" "r") t t))
+
+(deftest xygit-clone-remembers-password-for-new-repository ()
+  "クローンで答えたパスワードを、できたリポジトリのフェッチなどでも使う"
+  (with-xygit-tests-directory (:read '("r"))
+    (xygit-tests--open)
+    (setq dirs (list dir))
+    (with-xygit-tests-answers (list "pw")
+      (with-xygit-tests-clone-job
+	(let* ((text "Password for 'https://me@example.com': ")
+	       (first (ed::xygit-answer job "git" text)))
+	  (ed::xygit-finish-job job 0 "")
+	  (list first
+		(ed::xygit-answer (ed::make-xygit-job
+				   :repo (ed::make-xygit-repo :kind :local :root (concat dir "/r")))
+				  "git" text)
+		(length asked))))))
+  => ("pw" "pw" 1))
+
+(deftest-with-tramp xygit-read-remote-directory ()
+  "リモートのバッファでは、リモートのディレクトリを選ぶ"
+  (let ((answers '("/ssh:h:/srv/x" "/ssh:h:" "/ssh:h:/")) (defaults nil))
+    (with-fake-functions
+	((read-string (prompt &key default) (push default defaults) (pop answers)))
+      (let ((from (ed::make-xygit-repo :kind :remote :root "/home/u/r"
+				       :vec (ed::tramp-dissect-file-name "/ssh:h:/home/u/r"))))
+	(flet ((ask ()
+		 (let* ((repo (ed::xygit-read-directory "" from))
+			(child (ed::xygit-child-repo repo "n")))
+		   (list (ed::xygit-repo-kind repo) (ed::xygit-repo-root repo)
+			 (ed::xygit-repo-file-name child "") (ed::xygit-remote-root child)))))
+	  (list (ask) (ask) (ask) (car defaults))))))
+  => ((:remote "/srv/x" "/ssh:h:/srv/x/n/" "/srv/x/n")
+      (:remote "~" "/ssh:h:~/n/" "n")
+      (:remote "/" "/ssh:h:/n/" "/n")
+      "/ssh:h:/home/u/r/"))
+
 ;;; tramp との関係
 
 (defmacro without-xygit-tests-tramp (&body body)

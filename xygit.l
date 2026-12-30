@@ -33,7 +33,8 @@
 	  *xygit-faces* *xygit-save-buffers* *xygit-mode-map* *xygit-commit-mode-map*
 	  xygit-conflict-mode *xygit-conflict-mode-map* xygit-next-conflict xygit-previous-conflict
 	  xygit-keep-ours xygit-keep-theirs xygit-keep-both
-	  xygit-find-file-revision *xygit-blob-mode-map* xygit-blame))
+	  xygit-find-file-revision *xygit-blob-mode-map* xygit-blame
+	  xygit-init magit-init xygit-clone magit-clone *xygit-clone-mode-map*))
 
 ;;; 設定
 
@@ -494,6 +495,7 @@
 
 (defstruct xygit-job
   repo args callback
+  (target nil)		; クローンで作るリポジトリ。質問の表示と答えの記憶に、REPO の代わりに使う
   (process nil)		; ローカルの git
   (buffer nil)		; ローカルの git の出力
   (directory nil)	; askpass などを置く一時ディレクトリ (リモートではリモートのパス)
@@ -529,12 +531,13 @@
 (defun xygit-find-job (repo)
   (find repo *xygit-running* :key #'xygit-job-repo :test #'xygit-repo-equal))
 
-(defun xygit-start (repo args callback &optional message-text)
+(defun xygit-start (repo args callback &optional message-text target)
   "git を ARGS で実行し、終わるのを待たずに戻る。終わったら CALLBACK を (成功したか 出力)
-で呼ぶ。MESSAGE-TEXT は、標準入力 (-F -) で渡すコミットメッセージ。"
+で呼ぶ。MESSAGE-TEXT は、標準入力 (-F -) で渡すコミットメッセージ。TARGET は、クローンで
+作るリポジトリ (REPO は、それを置くディレクトリ)。"
   (when (xygit-find-job repo)
     (error "このリポジトリでは、まだ git が動いています (C-g で中止)"))
-  (let ((job (make-xygit-job :repo repo :args args :callback callback)))
+  (let ((job (make-xygit-job :repo repo :args args :callback callback :target target)))
     (if (eq (xygit-repo-kind repo) :local)
 	(xygit-start-local job message-text)
       (xygit-start-remote job message-text))
@@ -653,7 +656,8 @@
 (defun xygit-answer (job source text)
   "SOURCE (\"git\" か \"ssh\") の質問 TEXT に答える文字列を返す。やめるときは quit する。"
   (let* ((text (xygit-clean-question text))
-	 (name (xygit-repo-name (xygit-job-repo job)))
+	 (repo (or (xygit-job-target job) (xygit-job-repo job)))
+	 (name (xygit-repo-name repo))
 	 (prompt (format nil "~A: ~A" name (substitute-string text "\n" " "))))
     (cond ((and (string/= source "git")
 		(string-match *xygit-yes-no-regexp* text))
@@ -662,7 +666,7 @@
 	   (read-secret-string prompt :caption "xygit"))
 	  (t
 	   (let* ((key (format nil "xygit ~A: ~A"
-			       (xygit-repo-file-name (xygit-job-repo job) "") text))
+			       (xygit-repo-file-name repo "") text))
 		  ;; 同じことをもう一度聞かれたら、前の答えは間違い
 		  (again (assoc key (xygit-job-passwords job) :test #'equal))
 		  (answer (or (and (not again) (secret-get :xygit key))
@@ -1005,6 +1009,10 @@
 ;; ファイルの過去の版のバッファなら、(リポジトリ コミット パス 開く前のバッファ)
 (defvar-local xygit-blob nil)
 
+;; 上のディレクトリも含めて、リポジトリがないとき。.git が壊れているときのメッセージ
+;; (not a git repository: 場所) には一致させない
+(defvar *xygit-no-repository-regexp* "not a git repository (or any")
+
 (defun xygit-directory-location ()
   "カレントバッファのディレクトリを (種類 パス VEC) で返す。"
   ;; tramp を読み込んでいなければ、リモートのバッファもない
@@ -1018,32 +1026,45 @@
 	  (t
 	   (list :local (default-directory) nil)))))
 
-(defun xygit-find-repo (&optional noerror)
-  "カレントバッファのディレクトリを含むリポジトリを返す。"
+(defun xygit-location-repo (location)
+  "LOCATION (種類 パス VEC) のディレクトリをルートとする xygit-repo を返す。git では調べない。"
+  (multiple-value-bind (kind path vec)
+      (values-list location)
+    (make-xygit-repo :kind kind :vec vec
+		     :root (if (string-match "^\\([A-Za-z]:\\)?/$" path)
+			       path
+			     (string-right-trim "/" path)))))
+
+(defun xygit-rev-parse (repo &rest options)
+  "REPO のディレクトリで git rev-parse を実行し、xygit-run と同じ値を返す。リポジトリでない
+ことはメッセージで見分けるので、翻訳させない。"
+  (let ((*xygit-environment* (cons '("LC_ALL" . "C") *xygit-environment*)))
+    (xygit-run repo (cons "rev-parse" options))))
+
+(defun xygit-find-repo (&optional missing)
+  "カレントバッファのディレクトリを含むリポジトリを返す。リポジトリの中でなければ、MISSING が
+あれば、そのディレクトリの xygit-repo を渡して呼んだ値を返し、なければエラーにする。"
   (when xygit-blob
     (return-from xygit-find-repo (first xygit-blob)))
-  (multiple-value-bind (kind path vec)
-      (values-list (xygit-directory-location))
-    (let ((repo (make-xygit-repo :kind kind :vec vec
-				 :root (if (string-match "^\\([A-Za-z]:\\)?/$" path)
-					   path
-					 (string-right-trim "/" path)))))
-      (multiple-value-bind (code out err)
-	  (xygit-run repo '("rev-parse" "--show-toplevel" "--absolute-git-dir"))
-	(let* ((lines (xygit-lines (substitute-string (xygit-decode out) "\r" "")))
-	       (root (or (first lines) "")))
-	  (cond ((and (eql code 0) (string/= root ""))
-		 (setf (xygit-repo-root repo) root
-		       (xygit-repo-git-dir repo) (and (eq kind :local) (second lines)))
-		 repo)
-		(noerror nil)
-		((string-match "not a git repository" err)
-		 (error "~A~%Git のリポジトリではありません" (xygit-repo-file-name repo "")))
-		(t
-		 (error "~A~%~A" (xygit-repo-file-name repo "")
-			(if (string= err "")
-			    "作業ツリーのないリポジトリには対応していません"
-			  (xygit-error-text err))))))))))
+  (let ((repo (xygit-location-repo (xygit-directory-location))))
+    (multiple-value-bind (code out err)
+	(xygit-rev-parse repo "--show-toplevel" "--absolute-git-dir")
+      (let* ((lines (xygit-lines (substitute-string (xygit-decode out) "\r" "")))
+	     (root (or (first lines) "")))
+	(cond ((and (eql code 0) (string/= root ""))
+	       (setf (xygit-repo-root repo) root
+		     (xygit-repo-git-dir repo) (and (eq (xygit-repo-kind repo) :local)
+						    (second lines)))
+	       repo)
+	      ((and missing (string-match *xygit-no-repository-regexp* err))
+	       (funcall missing repo))
+	      ((string-match "not a git repository" err)
+	       (error "~A~%Git のリポジトリではありません" (xygit-repo-file-name repo "")))
+	      (t
+	       (error "~A~%~A" (xygit-repo-file-name repo "")
+		      (if (string= err "")
+			  "作業ツリーのないリポジトリには対応していません"
+			(xygit-error-text err)))))))))
 
 ;;; 状態の解析
 
@@ -1716,7 +1737,8 @@ non-nil。選んだ範囲に変更がなければ nil を返す。"
 	       (#\m xygit-merge-menu) (#\r xygit-rebase-menu) (#\z xygit-stash-menu)
 	       (#\t xygit-tag-menu) (#\X xygit-reset-menu)
 	       (#\A xygit-cherry-pick-menu) (#\V xygit-revert-menu)
-	       (#\w xygit-copy-hash) (#\B xygit-blame)))
+	       (#\w xygit-copy-hash) (#\B xygit-blame)
+	       (#\I xygit-init) (#\C xygit-clone)))
     (define-key *xygit-mode-map* (first x) (second x))))
 
 (defun xygit-mode ()
@@ -2978,6 +3000,7 @@ C-c ^ n / p で次・前の競合へ移り、C-c ^ o / t / b で、こちら・�
   P  プッシュ      F  プル          f  フェッチ      z  スタッシュ
   m  マージ        r  リベース      t  タグ          X  リセット
   A  チェリーピック  V  リバート
+  I  リポジトリを作る (init)     C  クローン
 
   $    実行した git のコマンドと出力
   C-g  動いている git を中止
@@ -3618,15 +3641,278 @@ C-c ^ n / p で次・前の競合へ移り、C-c ^ o / t / b で、こちら・�
 				  (when (yes-or-no-p "タグ ~A を削除しますか?" name)
 				    (xygit-start-and-refresh repo (list "tag" "-d" name))))))))))
 
+;;; 作成とクローン
+
+(defun xygit-place (repo)
+  "REPO のディレクトリを調べ、リポジトリのルートなら :root、リポジトリの中なら :inside、
+どちらでもなければ nil を返す。"
+  (multiple-value-bind (code out err)
+      (xygit-rev-parse repo "--is-inside-work-tree" "--show-prefix")
+    (let ((lines (xygit-lines (substitute-string (xygit-decode out) "\r" ""))))
+      (cond ((and (eql code 0) (equal (first lines) "true"))
+	     (if (equal (or (second lines) "") "") :root :inside))
+	    ((string-match *xygit-no-repository-regexp* err)
+	     nil)
+	    ;; .git の中など
+	    ((eql code 0)
+	     (error "~A~%.git の中か、作業ツリーのないリポジトリです" (xygit-repo-file-name repo "")))
+	    (t
+	     (error "~A~%~A" (xygit-repo-file-name repo "") (xygit-error-text err)))))))
+
+(defun xygit-read-directory (prompt default)
+  "ディレクトリを聞いて、xygit-repo にして返す (リポジトリでなくてもよい)。DEFAULT は、最初に
+入れておく xygit-repo。"
+  (let* ((name (append-trail-slash (xygit-repo-file-name default "")))
+	 ;; read-directory-name は、リモートのディレクトリを選べない
+	 (dir (if (eq (xygit-repo-kind default) :remote)
+		  (read-string prompt :default name)
+		(read-directory-name prompt :default name))))
+    (when (string= dir "")
+      (plain-error "場所を入力してください"))
+    (xygit-location-repo
+     (cond ((and (modulep "tramp") (tramp-file-name-p dir))
+	    (let ((vec (tramp-dissect-file-name dir)))
+	      (when (string= (fifth vec) "")
+		(setq vec (tramp-vec-with-path vec "~")))
+	      (list :remote (fifth vec) vec)))
+	   (t
+	    (setq dir (append-trail-slash (map-backslash-to-slash (namestring dir))))
+	    (unless (file-directory-p dir)
+	      (plain-error "フォルダがありません: ~A" dir))
+	    (if (wsl-file-name-p dir)
+		(progn
+		  (xygit-require-tramp)
+		  (let ((vec (tramp-wsl-vec dir)))
+		    (list :wsl (fifth vec) vec)))
+	      (list :local dir nil)))))))
+
+(defun xygit-current-directory-repo ()
+  "カレントバッファのディレクトリを、xygit-repo にして返す。xygit の画面ならリポジトリのルート。"
+  (let ((repo (or xygit-repo (first xygit-blob))))
+    (if repo
+	(copy-xygit-repo repo)
+      (xygit-location-repo (xygit-directory-location)))))
+
+(defun xygit-open-root (repo)
+  "作ったばかりの REPO のルートを、git から見た名前にそろえて返す。"
+  (let ((out (xygit-output repo '("rev-parse" "--show-toplevel" "--absolute-git-dir"))))
+    (multiple-value-bind (root git-dir)
+	(values-list (xygit-lines (substitute-string (or out "") "\r" "")))
+      (when (or (null root) (string= root ""))
+	(error "~A~%リポジトリを開けません" (xygit-repo-file-name repo "")))
+      (setf (xygit-repo-root repo) root)
+      (when (eq (xygit-repo-kind repo) :local)
+	(setf (xygit-repo-git-dir repo) git-dir))
+      repo)))
+
+(defun xygit-create (repo)
+  "REPO のディレクトリにリポジトリを作り、その xygit-repo を返す。"
+  (xygit-do repo '("init"))
+  (xygit-open-root repo))
+
+(defun xygit-offer-init (repo)
+  "リポジトリでないところで xygit-status を実行したとき、作るかを確認する。"
+  (unless (yes-or-no-p "Git のリポジトリではありません。ここに作りますか?~%~%  ~A"
+		       (xygit-repo-file-name repo ""))
+    (quit))
+  (xygit-create repo))
+
+(defun xygit-init ()
+  "ディレクトリを聞いて Git のリポジトリを作り (git init)、状態を表示する。"
+  (interactive)
+  (let ((repo (xygit-read-directory "Create repository in: " (xygit-current-directory-repo))))
+    (case (xygit-place repo)
+      (:root
+       (plain-error "すでに Git のリポジトリです: ~A" (xygit-repo-file-name repo "")))
+      (:inside
+       (unless (yes-or-no-p "ほかのリポジトリの中です。それでも、ここに作りますか?~%~%  ~A"
+			    (xygit-repo-file-name repo ""))
+	 (quit))))
+    (xygit-show-status (xygit-create repo))
+    (message "リポジトリを作りました: ~A" (xygit-repo-file-name repo ""))))
+
+(setf (symbol-function 'magit-init) #'xygit-init)
+
+(defun xygit-check-url (url)
+  "クローン元として使えない URL ならエラーにする。"
+  (let ((url (string-trim " \t" url)))
+    (cond ((or (string= url "") (string-match "^-" url)
+	       (find-if #'(lambda (c) (< (char-code c) 32)) url))
+	   (plain-error "URL が正しくありません"))
+	  ;; コマンドラインと .git/config と実行の記録に残ってしまう
+	  ((string-match "^[A-Za-z0-9+.-]+://[^/:]*:[^/]*@" url)
+	   (plain-error "URL にパスワードを書かないでください。必要なら、あとで聞きます"))
+	  ;; 相対パスは、どこから見たものかが分かりにくい
+	  ((not (string-match "^\\([^/\\]+:\\|/\\|\\\\\\\\\\)" url))
+	   (plain-error "URL か、絶対パスを入力してください: ~A" url)))
+    url))
+
+(defun xygit-url-name (url)
+  "URL からクローンしたときのフォルダの名前を返す。git と同じように、最後の部分から .git を除く。"
+  (let* ((s (string-right-trim "/\\" url))
+	 (s (if (string-match "[/\\]\\.git$" s) (subseq s 0 (match-beginning 0)) s))
+	 (pos (position-if #'(lambda (c) (find c "/\\:")) s :from-end t))
+	 (s (if pos (subseq s (1+ pos)) s)))
+    (if (string-match "\\.git$" s) (subseq s 0 (match-beginning 0)) s)))
+
+(defun xygit-check-directory-name (name)
+  (when (or (string= name "") (string-equal name ".git")
+	    (string-match "[. ]$" name)
+	    (find-if #'(lambda (c) (or (< (char-code c) 32) (find c "/\\:*?\"<>|"))) name))
+    (plain-error "フォルダの名前が正しくありません: ~A" name))
+  name)
+
+(defun xygit-clone-default-directory ()
+  "クローンを置く場所の初期値。リポジトリの中なら、そのリポジトリの隣にする。"
+  (let ((repo (case buffer-mode
+		(xygit-mode xygit-repo)
+		;; xygit-repo は、前に選んだ場所
+		(xygit-clone-mode nil)
+		(t (ignore-errors (xygit-find-repo))))))
+    (if (null repo)
+	(xygit-current-directory-repo)
+      (let* ((root (xygit-repo-root repo))
+	     (pos (position #\/ root :from-end t))
+	     (parent (and pos (subseq root 0 (1+ pos)))))
+	(xygit-location-repo
+	 (list (xygit-repo-kind repo) (or parent root)
+	       (and (xygit-repo-vec repo)
+		    (tramp-vec-with-path (xygit-repo-vec repo) (or parent root)))))))))
+
+(defun xygit-child-repo (parent name)
+  "PARENT のディレクトリの中の NAME をルートとする xygit-repo を返す。"
+  (let* ((root (concat (string-right-trim "/" (xygit-repo-root parent)) "/" name))
+	 (vec (xygit-repo-vec parent)))
+    (make-xygit-repo :kind (xygit-repo-kind parent) :root root
+		     :vec (and vec (tramp-vec-with-path vec root)))))
+
+(defun xygit-clone (url)
+  "URL のリポジトリをクローンする。置く場所とフォルダの名前を聞き、終わるのを待たずに戻る。"
+  (interactive "sClone from: ")
+  (let* ((url (xygit-check-url url))
+	 (parent (xygit-read-directory "Clone into (parent directory): "
+				       (xygit-clone-default-directory)))
+	 (name (xygit-check-directory-name
+		(read-string "Directory name: " :default (xygit-url-name url))))
+	 (target (xygit-child-repo parent name)))
+    (when (and (xygit-place parent)
+	       (not (yes-or-no-p "ほかのリポジトリの中です。それでも、ここに置きますか?~%~%  ~A"
+				 (xygit-repo-file-name target ""))))
+      (quit))
+    (xygit-check-file-names parent (list name))
+    (let ((buffer (xygit-clone-buffer parent target url)))
+      (handler-case
+	  (xygit-start parent (list "clone" "--" url name)
+		       #'(lambda (ok text)
+			   (xygit-clone-finished buffer target url ok text))
+		       nil target)
+	(error (c)
+	  (delete-buffer buffer)
+	  (error c)))
+      (set-buffer buffer))))
+
+(setf (symbol-function 'magit-clone) #'xygit-clone)
+
+;;; クローンの画面。終わっても勝手には切り替えず、RET で状態の画面を開く
+
+(defvar-local xygit-clone-target nil)	; できあがったリポジトリ
+
+(defvar *xygit-clone-mode-map* nil)
+(unless *xygit-clone-mode-map*
+  (setq *xygit-clone-mode-map* (make-sparse-keymap))
+  (define-key *xygit-clone-mode-map* #\RET 'xygit-clone-visit)
+  (define-key *xygit-clone-mode-map* #\q 'xygit-clone-quit)
+  (define-key *xygit-clone-mode-map* #\$ 'xygit-show-process)
+  (define-key *xygit-clone-mode-map* #\C-g 'xygit-cancel))
+
+(defun xygit-clone-buffer (parent target url)
+  (let ((buffer (create-new-buffer (format nil "*xygit-clone: ~A*" (xygit-repo-name target)))))
+    (save-excursion
+      (set-buffer buffer)
+      (setq buffer-mode 'xygit-clone-mode)
+      (setq mode-name "Git Clone")
+      (use-keymap *xygit-clone-mode-map*)
+      (setq need-not-save t)
+      (setq auto-save nil)
+      (setq kept-undo-information nil)
+      ;; C-g で中止できるように、動いている git と同じものにする。終わったら nil に戻す
+      (setq xygit-repo parent))
+    (xygit-clone-render buffer target url "クローンしています... (C-g で中止、q で隠す)" "")
+    buffer))
+
+(defun xygit-clone-render (buffer target url state text)
+  (save-excursion
+    (set-buffer buffer)
+    (setq buffer-read-only nil)
+    (erase-buffer buffer)
+    (clear-all-text-attributes)
+    (xygit-insert "クローン" :section)
+    (insert (format nil "~%~%元:     ~A~%保存先: ~A~%~%~A~%" url (xygit-repo-file-name target "") state))
+    (unless (string= text "")
+      (insert "\n" text "\n"))
+    (goto-char (point-min))
+    (set-buffer-modified-p nil)
+    (setq buffer-read-only t)))
+
+(defun xygit-clone-finished (buffer target url ok text)
+  "クローンの git が終わったときに呼ばれる。"
+  (let ((cancelled (string-match "^中止しました\n" text))
+	(name (xygit-repo-name target)))
+    (unless (deleted-buffer-p buffer)
+      (xygit-clone-render buffer target url
+			  (cond (ok "終わりました。RET で状態の画面を開きます (q で閉じる)")
+				((and cancelled
+				      (not (eq (xygit-repo-kind target) :remote))
+				      (file-directory-p (xygit-repo-file-name target "")))
+				 "中止しました (q で閉じる)。途中まで作ったフォルダが残っています。中身を確かめて削除してください")
+				(cancelled "中止しました (q で閉じる)")
+				(t "失敗しました (q で閉じる)"))
+			  (if ok ""
+			    (xygit-error-text (substitute-string text "\r" "\n"))))
+      (save-excursion
+	(set-buffer buffer)
+	(setq xygit-repo nil)
+	(setq xygit-clone-target (and ok target)))
+      (refresh-screen))
+    (cond (ok
+	   (message "~A をクローンしました" name))
+	  (cancelled
+	   (message "~A のクローンを中止しました" name))
+	  (t
+	   (message "~A をクローンできませんでした: ~A ($ で確認)" name (xygit-error-summary text))
+	   (ding)))))
+
+(defun xygit-clone-visit ()
+  "クローンしたリポジトリの状態を表示する。"
+  (interactive)
+  (let ((buffer (selected-buffer))
+	(target (or xygit-clone-target
+		    (plain-error "まだクローンできていません"))))
+    (xygit-show-status (xygit-open-root target))
+    (delete-buffer buffer)))
+
+(defun xygit-clone-quit ()
+  "クローンの画面を閉じる。まだ動いていれば、隠すだけにする。"
+  (interactive)
+  (let ((buffer (selected-buffer)))
+    (if xygit-repo
+	(progn
+	  (set-buffer (other-buffer buffer))
+	  (bury-buffer buffer))
+      (delete-buffer buffer))))
+
 ;;; 入り口
 
 (defun xygit-status ()
-  "カレントバッファのファイルがあるリポジトリの状態を表示する。"
+  "カレントバッファのファイルがあるリポジトリの状態を表示する。リポジトリでなければ、そこに
+作るかを確認する。"
   (interactive)
-  (let ((repo (or (and (eq buffer-mode 'xygit-mode) xygit-repo)
-		  (xygit-find-repo))))
-    (xygit-save-repo-buffers repo)
-    (let ((keep (and (xygit-status-buffer repo) t)))
-      (xygit-show repo :status "xygit" #'(lambda () (xygit-load-status repo)) keep))))
+  (xygit-show-status (or (and (eq buffer-mode 'xygit-mode) xygit-repo)
+			 (xygit-find-repo #'xygit-offer-init))))
+
+(defun xygit-show-status (repo)
+  (xygit-save-repo-buffers repo)
+  (let ((keep (and (xygit-status-buffer repo) t)))
+    (xygit-show repo :status "xygit" #'(lambda () (xygit-load-status repo)) keep)))
 
 (setf (symbol-function 'magit-status) #'xygit-status)

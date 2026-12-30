@@ -16,7 +16,7 @@
   ("description" . "xyzzy で Git を操作する画面 (Emacs の Magit を参考にしたもの)")
   ("category" "Development")
   ("depends")
-  ("changes" . "競合の解決 (e)、過去のコミットに変更を混ぜる機能 (c f)、ファイルの過去の版を開く機能、blame (B) を追加。コミットの画面の RET は、今のファイルではなくその時点の版を開く (今のファイルは o)")
+  ("changes" . "競合の解決 (e)、過去のコミットに変更を混ぜる機能 (c f)、ファイルの過去の版を開く機能、blame (B)、リポジトリの作成 (I) とクローン (C) を追加。コミットの画面の RET は、今のファイルではなくその時点の版を開く (今のファイルは o)")
   ("notice" . "xyzzy 0.2.2.300 以降 (派生版) が必要です。
 https://github.com/mtakemi/xyzzy
 リモートと WSL のリポジトリでは、tramp も必要です (自動ではインストールされません)。
