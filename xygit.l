@@ -4117,7 +4117,50 @@ CURRENT は除く。"
 			(list #\s "ブランチだけを動かす (--soft)"
 			      #'(lambda () (reset "--soft" "ファイルの内容とステージは変わりません。")))
 			(list #\h "ファイルも戻す (--hard)"
-			      #'(lambda () (reset "--hard" "コミットしていない変更は、すべてなくなります。"))))))))
+			      #'(lambda () (reset "--hard" "コミットしていない変更は、すべてなくなります。")))
+			(list #\f "1 つのファイルを、選んだ版に戻す"
+			      #'(lambda () (xygit-restore-file repo commit (xygit-path-at-point)))))))))
+
+(defun xygit-path-at-point ()
+  "カーソルのところのファイルか差分のパスを返す。なければ nil。"
+  (let ((item (xygit-current-item)))
+    (case (and item (xygit-item-type item))
+      (:entry (xygit-entry-path (xygit-item-value item)))
+      (:hunk (xygit-file-diff-path (xygit-item-diff item))))))
+
+(defun xygit-restore-file (repo commit path)
+  "ファイルを 1 つ選んで、作業ツリーとステージを、選んだ版の内容にする。COMMIT と PATH は、
+あれば初期値にする。"
+  (let* ((ref (xygit-read-ref "Restore from: " repo '("refs/heads" "refs/remotes" "refs/tags")
+			      (or commit "HEAD")))
+	 ;; ブランチの名前と同じファイルがあっても、取り違えないようにハッシュで渡す
+	 (hash (or (xygit-output-line repo (list "rev-parse" "-q" "--verify" (concat ref "^{commit}")))
+		   (plain-error "コミットが見つかりません: ~A" ref)))
+	 (files (split-string (or (xygit-output repo (list "ls-tree" "-r" "-z" "--name-only" hash)) "")
+			      (code-char 0)))
+	 (file (completing-read "File: " files :must-match t
+				:default (or (car (member path files :test #'equal)) ""))))
+    (unless (member file files :test #'string=)
+      (plain-error "~A には、ないファイルです: ~A" ref file))
+    (xygit-check-file-names repo (list file))
+    ;; git は、追跡していないファイルを黙って上書きし、控えにも入らない
+    (when (string/= (or (xygit-output repo (list "--literal-pathspecs" "ls-files" "--others" "-z" "--" file))
+			(error "ファイルを調べられません: ~A" file))
+		    "")
+      (plain-error "追跡していないファイルがあるので、上書きしません: ~A" file))
+    (unless (yes-or-no-p "~A を ~A の内容に戻して、ステージしますか?~%いまの変更は、控えを作ってから捨てます。"
+			 file ref)
+      (quit))
+    (xygit-save-repo-buffers repo)
+    (let ((modified (find-if #'buffer-modified-p (xygit-path-buffers repo (list file)))))
+      (when modified
+	(plain-error "保存していない変更があります。保存するか、閉じてください: ~A" (buffer-name modified))))
+    (let ((backup (xygit-backup repo)))
+      (xygit-do repo (append (list "checkout" "-q" hash) *xygit-paths-options*)
+		(xygit-paths-input (list file)))
+      (xygit-after-change repo)
+      (message "~A を ~A の内容に戻しました~@[ (前の変更は git stash apply ~A)~]"
+	       file ref (and backup (subseq backup 0 10))))))
 
 ;;; スタッシュとタグ
 

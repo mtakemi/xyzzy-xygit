@@ -886,7 +886,7 @@ m
 $x 'y' XYGIT-OK
 " t nil :error))
 
-;;; 追跡先、送り先、空白
+;;; 追跡先、送り先、ファイルを戻す、空白
 
 (defmacro with-xygit-tests-remote (&body body)
   "main を送ってある origin (変数 remote) のある状態で、状態の画面を開いて BODY を実行する。"
@@ -943,6 +943,46 @@ $x 'y' XYGIT-OK
       (xygit-tests--git "log" "--format=%s")))
   => "2
 1")
+
+(deftest xygit-restore-file ()
+  "1 つのファイルだけを戻してステージし、前の変更は控えから戻せる"
+  (with-xygit-tests-repo (:keys '(#\f))
+    (xygit-tests--commit "1" '("a" "old\n") '("b" "old\n"))
+    (xygit-tests--commit "2" '("a" "new\n") '("b" "new\n"))
+    (xygit-tests--write "a" "mine\n")
+    (xygit-tests--open)
+    (xygit-tests--goto "変更 a")
+    (with-xygit-tests-prompts (asked "HEAD~1" :default)
+      (ed::xygit-reset-menu)
+      (let ((after (list (xygit-tests--read "a") (xygit-tests--read "b")
+			 (xygit-tests--git "status" "--short")))
+	    (hash (save-excursion
+		    (set-buffer ed::*xygit-process-buffer*)
+		    (goto-char (point-max))
+		    (scan-buffer "git stash apply \\([0-9a-f]+\\)" :regexp t :reverse t)
+		    (match-string 1))))
+	(list (mapcar #'second (reverse asked)) after (xygit-tests--git "show" (concat hash ":a"))))))
+  => (("HEAD" "a") ("old
+" "new
+" "M  a") "mine"))
+
+(deftest xygit-restore-file-refused ()
+  "その版にないファイルと、追跡していないファイルの上書きは断る"
+  (with-xygit-tests-repo ()
+    (xygit-tests--commit "1" '("a" "a\n") '("b" "b\n"))
+    (xygit-tests--git "rm" "-q" "b")
+    (xygit-tests--git "commit" "-q" "-m" "2")
+    (xygit-tests--write "b" "mine\n")
+    (xygit-tests--open)
+    (mapcar #'(lambda (file)
+		(with-xygit-tests-prompts (asked "HEAD~1" file)
+		  (list (handler-case (progn (ed::xygit-restore-file ed::xygit-repo nil nil) :ok)
+			  (error () :error))
+			(xygit-tests--read "b"))))
+	    '("none" "b")))
+  => ((:error "mine
+") (:error "mine
+")))
 
 (deftest xygit-ignore-space ()
   "コミットと差分の画面で、空白の違いを無視する。状態の画面では使えない"
