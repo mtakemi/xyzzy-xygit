@@ -1595,6 +1595,98 @@ y 1 " "foo"))
   => (t "Merge branch 'topic'
 " "Merge branch 'topic'" ""))
 
+(defun xygit-tests--repo ()
+  "画面から開いたときと同じ、手元のリポジトリの xygit-repo。"
+  (ed::make-xygit-repo :kind :local :root *xygit-tests-dir* :git-dir (xygit-tests--path ".git")))
+
+(defun xygit-tests--rebase (todo)
+  "TODO の内容で、最初のコミットから対話的なリベースをする。途中で止まってもよい。"
+  (xygit-tests--write ".git/xygit-tests-todo" todo)
+  (let ((ed::*xygit-environment* (cons '("GIT_SEQUENCE_EDITOR" . "cp .git/xygit-tests-todo")
+				       (remove "GIT_SEQUENCE_EDITOR" ed::*xygit-environment*
+					       :key #'car :test #'string=))))
+    (ed::xygit-run (ed::make-xygit-repo :kind :local :root *xygit-tests-dir*)
+		   '("rebase" "-i" "--root"))))
+
+(defun xygit-tests--operation (&optional (repo (xygit-tests--repo)))
+  "途中の操作の名前。なければ nil。"
+  (let ((s (ed::xygit-operation repo)))
+    (and s (subseq s 0 (position #\SPC s)))))
+
+(defun xygit-tests--with-rebase-folders (fn)
+  "リベースなどの状態のフォルダを順に作り、それぞれで FN を呼んだ値のリストを返す。"
+  (flet ((folder (name) (create-directory (xygit-tests--path name))))
+    (list (funcall fn)
+	  (progn (folder ".git/rebase-apply") (funcall fn))
+	  ;; git am
+	  (progn (xygit-tests--write ".git/rebase-apply/applying" "") (funcall fn))
+	  (progn (folder ".git/rebase-merge") (funcall fn)))))
+
+(deftest xygit-operation-folders ()
+  "リベースの途中かどうかを、フォルダで調べる。git am の途中はリベースとみなさない"
+  (with-xygit-tests-repo ()
+    (xygit-tests--with-rebase-folders #'xygit-tests--operation))
+  => (nil "リベース" nil "リベース"))
+
+(deftest xygit-operation-folders-remote ()
+  "離れたところでの調べ方も、同じ結果になる。空白のある作業ツリーでも調べられる"
+  (with-xygit-tests-repo ()
+    (xygit-tests--commit "1" '("a" "a\n"))
+    (xygit-tests--git "worktree" "add" "-q" "-b" "topic" "w t")
+    (let ((repo (ed::make-xygit-repo :kind :local :root *xygit-tests-dir*))
+	  (tree (ed::make-xygit-repo :kind :local :root (xygit-tests--path "w t"))))
+      (list (xygit-tests--with-rebase-folders #'(lambda () (xygit-tests--operation repo)))
+	    (xygit-tests--operation tree)
+	    (progn
+	      (create-directory
+	       (concat (xygit-tests--git "-C" "w t" "rev-parse" "--absolute-git-dir") "/rebase-merge"))
+	      (xygit-tests--operation tree)))))
+  => ((nil "リベース" nil "リベース") nil "リベース"))
+
+(deftest xygit-operation-stopped-rebase ()
+  "break や exec の失敗で止まったリベースも、途中とみなす。r r で続けて終われば、みなさない"
+  (with-xygit-tests-repo (:keys '(#\r))
+    (xygit-tests--commit "1" '("a" "a\n"))
+    (xygit-tests--commit "2" '("a" "b\n"))
+    (let* ((first (xygit-tests--git "rev-parse" "HEAD~1"))
+	   (second (xygit-tests--git "rev-parse" "HEAD"))
+	   (stopped (mapcar #'(lambda (stop)
+				(xygit-tests--rebase (format nil stop first second))
+				(prog1 (xygit-tests--operation)
+				  (xygit-tests--git "rebase" "--abort")))
+			    '("pick ~A\nexec false\npick ~A\n" "edit ~A\npick ~A\n"))))
+      (xygit-tests--rebase (format nil "pick ~A\nbreak\npick ~A\n" first second))
+      (xygit-tests--open)
+      (let ((view (and (string-match "途中:     リベース" (xygit-tests--view)) t)))
+	(ed::xygit-rebase-menu)
+	(xygit-tests--wait)
+	(list stopped view (xygit-tests--operation)
+	      (string= second (xygit-tests--git "rev-parse" "main"))))))
+  => (("リベース" "リベース") t nil t))
+
+(deftest xygit-cherry-pick-while-rebasing ()
+  "リベースを止めている間に、チェリーピックを始められる。競合したら、そちらの途中とみなす"
+  (with-xygit-tests-repo (:keys '(#\A #\A))
+    (xygit-tests--commit "1" '("a" "a\n"))
+    (xygit-tests--git "branch" "topic")
+    (xygit-tests--commit "2" '("a" "b\n"))
+    (xygit-tests--git "checkout" "-q" "topic")
+    (xygit-tests--commit "new" '("n" "n\n"))
+    (xygit-tests--commit "conflict" '("a" "c\n"))
+    (xygit-tests--git "checkout" "-q" "main")
+    (create-directory (xygit-tests--path ".git/rebase-merge"))
+    (xygit-tests--open)
+    (ed::xygit-show-log ed::xygit-repo "log" '("topic"))
+    (let ((log (selected-buffer)))
+      (flet ((pick (subject)
+	       (set-buffer log)
+	       (xygit-tests--goto subject)
+	       (ed::xygit-cherry-pick-menu)
+	       (xygit-tests--wait)
+	       (list (xygit-tests--git "log" "-1" "--format=%s") (xygit-tests--operation))))
+	(list (pick " new") (pick " conflict")))))
+  => (("new" "リベース") ("new" "チェリーピック")))
+
 (deftest xygit-stash ()
   (with-xygit-tests-repo (:keys '(#\u #\p) :read '("しまう"))
     (xygit-tests--commit "1" '("a" "a\n"))
@@ -2016,7 +2108,7 @@ c
 (deftest xygit-fixup-refused ()
   "混ぜられないときは、何も変えない"
   (with-xygit-tests-repo ()
-    (let ((repo (ed::make-xygit-repo :kind :local :root *xygit-tests-dir*)))
+    (let ((repo (xygit-tests--repo)))
       (flet ((try (commit)
 	       (xygit-tests--error #'(lambda () (ed::xygit-commit-fixup repo commit)))))
 	(xygit-tests--commit "1" '("a" "a\n"))
@@ -2047,7 +2139,7 @@ m
 (deftest xygit-fixup-confirmation ()
   "送ったコミットなら先に確認する。残っている fixup! も一緒に混ざることを知らせる"
   (with-xygit-tests-repo ()
-    (let ((repo (ed::make-xygit-repo :kind :local :root *xygit-tests-dir*))
+    (let ((repo (xygit-tests--repo))
 	  (asked nil) (answers (list t nil nil)))
       (xygit-tests--commit "1" '("a" "a\n"))
       (xygit-tests--git "update-ref" "refs/remotes/origin/main" "HEAD")

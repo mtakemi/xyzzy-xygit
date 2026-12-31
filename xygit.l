@@ -1657,21 +1657,43 @@ non-nil。選んだ範囲に変更がなければ nil を返す。"
 	 (mapcar #'(lambda (l) (split-string l (code-char 1) t)) (xygit-lines out)))))
 
 (defvar *xygit-operations*
+  ;; リベースを break などで止めて、ほかの操作をしていることがあるので、リベースは最後に調べる
   '(("MERGE_HEAD" . "マージ (m a で中止、c c で完了)")
-    ("REBASE_HEAD" . "リベース (r r で続行、r s で飛ばす、r a で中止)")
     ("CHERRY_PICK_HEAD" . "チェリーピック (A A で続行、A a で中止)")
-    ("REVERT_HEAD" . "リバート (V V で続行、V a で中止)")))
+    ("REVERT_HEAD" . "リバート (V V で続行、V a で中止)")
+    ("REBASE_HEAD" . "リベース (r r で続行、r s で飛ばす、r a で中止)")))
+
+;; REBASE_HEAD は、break や exec の失敗で止まったときにはないので、リベースの途中かどうかは、
+;; git が状態を置くフォルダで調べる。rebase-apply は、git am も使う (applying がある)。
+;; 離れたところでもほかの git と一緒に実行できるように、シェルを動かす別名にする
+(defvar *xygit-rebasing-arguments*
+  (list "-c" (concat "alias.xygit-rebasing=!IFS=; set -f; "
+		     "test -d $(git rev-parse --git-path rebase-merge) || "
+		     "{ d=$(git rev-parse --git-path rebase-apply); test -d $d && ! test -f $d/applying; }")
+	"xygit-rebasing"))
 
 (defun xygit-operation-arguments (name)
-  (list "rev-parse" "-q" "--verify" name))
+  "NAME の操作の途中なら成功する git の引数を返す。"
+  (if (string= name "REBASE_HEAD")
+      *xygit-rebasing-arguments*
+    (list "rev-parse" "-q" "--verify" name)))
+
+(defun xygit-operation-p (repo name)
+  "NAME の操作の途中なら nil でない値を返す。"
+  (if (xygit-repo-git-dir repo)
+      (flet ((path (file) (merge-pathnames file (xygit-repo-git-dir repo))))
+	(if (string= name "REBASE_HEAD")
+	    (or (file-directory-p (path "rebase-merge"))
+		(and (file-directory-p (path "rebase-apply"))
+		     (not (file-exist-p (path "rebase-apply/applying")))))
+	  (file-exist-p (path name))))
+    (eql 0 (xygit-run repo (xygit-operation-arguments name)))))
 
 (defun xygit-operation (repo)
   "マージやリベースの途中なら、それを知らせる文字列を返す。"
-  ;; git status の文面は言語によるので、参照があるかどうかで調べる
+  ;; git status の文面は言語によるので、参照やフォルダがあるかどうかで調べる
   (some #'(lambda (x)
-	    (and (if (xygit-repo-git-dir repo)
-		     (file-exist-p (merge-pathnames (car x) (xygit-repo-git-dir repo)))
-		   (eql 0 (xygit-run repo (xygit-operation-arguments (car x)))))
+	    (and (xygit-operation-p repo (car x))
 		 (cdr x)))
 	*xygit-operations*))
 
@@ -2684,7 +2706,7 @@ non-nil。選んだ範囲に変更がなければ nil を返す。"
   (flet ((commit (ref)
 	   (or (xygit-output-line repo (list "log" "-1" "--format=%h %s" ref "--")) ref)))
     (let ((name (find-if #'(lambda (x)
-			     (eql 0 (xygit-run repo (xygit-operation-arguments x))))
+			     (eql 0 (xygit-run repo (list "rev-parse" "-q" "--verify" x))))
 			 (mapcar #'car *xygit-operations*)))
 	  (branch (xygit-output-line repo '("symbolic-ref" "--short" "-q" "HEAD"))))
       (list (cond ((equal name "REBASE_HEAD")
@@ -4247,7 +4269,8 @@ CURRENT は除く。"
 					       (format nil "~A を適用する (途中なら続ける)" commit)
 					     "続ける")
 			      #'(lambda ()
-				  (cond ((string-match "続行" (or (xygit-operation repo) ""))
+				  ;; リベースを止めている間に、新しく始めることもある
+				  (cond ((string-match (concat "^" title) (or (xygit-operation repo) ""))
 					 (run "--continue"))
 					((null commit)
 					 (plain-error "コミットの行で実行してください"))
