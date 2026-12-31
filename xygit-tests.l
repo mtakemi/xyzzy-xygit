@@ -854,7 +854,7 @@ asked に入れる。"
 ;;; ブランチ・マージ・送受信など
 
 (deftest xygit-branches ()
-  (with-xygit-tests-repo (:keys '(#\c #\b #\m #\k) :read '("topic" "renamed") :ref '("HEAD" "main" "topic"))
+  (with-xygit-tests-repo (:keys '(#\c #\b #\m #\k) :read '("topic" "renamed") :ref '("HEAD" "main" "main" "topic"))
     (xygit-tests--commit "1" '("a" "a\n"))
     (xygit-tests--open)
     (let ((r nil))
@@ -869,6 +869,102 @@ asked に入れる。"
 topic" "topic" "main
 topic" "main" "renamed
 topic" "renamed" "renamed" "renamed"))
+
+(defmacro with-xygit-tests-prompts ((asked &rest answers) &body body)
+  "BODY の間、ミニバッファの質問に ANSWERS を順に答える。:default なら初期値のまま答える。
+ASKED に、質問、初期値、候補のリストを、新しい順に入れる。"
+  `(let ((,asked nil) (answers (list ,@answers)))
+     (flet ((answer (prompt default &optional refs)
+	      (push (list prompt default refs) ,asked)
+	      (let ((a (pop answers)))
+		(if (eq a :default) default a))))
+       (with-fake-functions
+	   ((read-string (prompt &key default history) (answer prompt default))
+	    (completing-read (prompt refs &key default must-match case-fold history)
+	      (answer prompt default refs)))
+	 ,@body))))
+
+(deftest xygit-create-branch-prompts ()
+  "起点、名前の順に聞く。起点の初期値は、カーソルのところのコミットか、いまのブランチ"
+  (with-xygit-tests-repo (:keys '(#\n #\n #\c))
+    (xygit-tests--commit "1" '("a" "a\n"))
+    (xygit-tests--commit "2" '("a" "b\n"))
+    (xygit-tests--git "remote" "add" "origin" ".")
+    (xygit-tests--git "update-ref" "refs/remotes/origin/foo" "HEAD^")
+    (xygit-tests--open)
+    (let ((first (xygit-tests--git "rev-parse" "--short" "HEAD^")))
+      (with-xygit-tests-prompts (asked :default "x" :default "y" "origin/foo" :default)
+	(goto-char (point-min))
+	(ed::xygit-branch-menu)
+	(xygit-tests--wait)
+	(xygit-tests--goto first)
+	(ed::xygit-branch-menu)
+	(xygit-tests--wait)
+	(goto-char (point-min))
+	(ed::xygit-branch-menu)
+	(xygit-tests--wait)
+	(list (mapcar #'(lambda (a) (if (equal (second a) first) :commit (second a)))
+		      (reverse asked))
+	      (mapcar #'first (last asked 2))
+	      (xygit-tests--git "for-each-ref" "--format=%(refname:short) %(subject) %(upstream:short)"
+				"refs/heads")
+	      (xygit-tests--git "symbolic-ref" "--short" "HEAD")))))
+  => (("main" "" :commit "" "main" "foo")
+      ("Name for new branch: " "Create branch from: ")
+      "foo 1 origin/foo
+main 2 
+x 2 
+y 1 " "foo"))
+
+(deftest xygit-create-branch-checks ()
+  "起点がなければ、名前を聞く前にやめる。使えない名前では作らない"
+  (with-xygit-tests-repo ()
+    (xygit-tests--commit "1" '("a" "a\n"))
+    (xygit-tests--open)
+    (flet ((try (&rest list)
+	     (with-xygit-tests-prompts (asked (first list) (second list))
+	       (list (handler-case
+			 (progn (ed::xygit-read-new-branch ed::xygit-repo "p" nil) :ok)
+		       (error () :error))
+		     (length asked)))))
+      (list (try "nothing" "x") (try "main" "main") (try "main" "a..b") (try "main" "")
+	    (try "main" "x"))))
+  => ((:error 1) (:error 2) (:error 2) (:error 2) (:ok 2)))
+
+(deftest xygit-checkout-local-branch ()
+  "候補から、いまのブランチと、手元に同じ名前があるリモートのブランチを除く"
+  (with-xygit-tests-repo (:keys '(#\l #\l))
+    (xygit-tests--commit "1" '("a" "a\n"))
+    (xygit-tests--git "branch" "topic")
+    (xygit-tests--git "remote" "add" "origin" ".")
+    (dolist (b '("main" "topic" "foo"))
+      (xygit-tests--git "update-ref" (concat "refs/remotes/origin/" b) "HEAD"))
+    (xygit-tests--open)
+    (with-xygit-tests-prompts (asked "origin/foo" "topic")
+      (ed::xygit-branch-menu)
+      (xygit-tests--wait)
+      (let ((made (xygit-tests--git "for-each-ref" "--format=%(HEAD)%(refname:short) %(upstream:short)"
+				    "refs/heads/foo")))
+	(ed::xygit-branch-menu)
+	(xygit-tests--wait)
+	(list (mapcar #'third (reverse asked)) made
+	      (xygit-tests--git "symbolic-ref" "--short" "HEAD")))))
+  => ((("topic" "origin/foo") ("main" "topic")) "*foo origin/foo" "topic"))
+
+(deftest xygit-rename-other-branch ()
+  "いまのもの以外のブランチの名前も変えられる。すでにある名前にはしない"
+  (with-xygit-tests-repo (:keys '(#\m #\m))
+    (xygit-tests--commit "1" '("a" "a\n"))
+    (xygit-tests--git "branch" "topic")
+    (xygit-tests--open)
+    (with-xygit-tests-prompts (asked "topic" "main" "topic" "new")
+      (let ((taken (handler-case (progn (ed::xygit-branch-menu) :ok) (error () :error))))
+	(ed::xygit-branch-menu)
+	(xygit-tests--wait)
+	(list taken (mapcar #'second (reverse asked))
+	      (xygit-tests--git "for-each-ref" "--format=%(HEAD)%(refname:short)" "refs/heads")))))
+  => (:error ("main" "topic" "main" "topic") "*main
+ new"))
 
 (deftest xygit-rejects-bad-refs ()
   "オプションと間違えられる名前は使わない"

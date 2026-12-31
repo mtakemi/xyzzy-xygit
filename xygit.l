@@ -3516,30 +3516,115 @@ C-c ^ n / p で次・前の競合へ移り、C-c ^ o / t / b で、こちら・�
 			 #'(lambda ()
 			     (let ((ref (xygit-read-ref "Checkout: " repo '("refs/heads" "refs/remotes"))))
 			       (xygit-checkout repo ref))))
+		   (list #\l "手元のブランチに切り替える (リモートのものは作る)"
+			 #'(lambda ()
+			     (xygit-checkout repo (xygit-read-local-branch repo))))
 		   (list #\c "作って切り替える"
 			 #'(lambda ()
-			     (let ((name (xygit-check-ref (read-string "New branch: "))))
-			       (run "checkout" "-b" name (xygit-read-start repo commit)))))
+			     (multiple-value-bind (name start)
+				 (xygit-read-new-branch repo "Create and checkout branch from: " commit)
+			       (run "checkout" "-b" name start))))
 		   (list #\n "作る (切り替えない)"
 			 #'(lambda ()
-			     (let ((name (xygit-check-ref (read-string "New branch: "))))
-			       (run "branch" name (xygit-read-start repo commit)))))
-		   (list #\m "いまのブランチの名前を変える"
+			     (multiple-value-bind (name start)
+				 (xygit-read-new-branch repo "Create branch from: " commit)
+			       (run "branch" name start))))
+		   (list #\m "名前を変える"
 			 #'(lambda ()
-			     (run "branch" "-m"
-				  (xygit-check-ref (read-string "Rename to: " :default (xygit-current-branch repo))))))
+			     (multiple-value-bind (old new)
+				 (xygit-read-rename repo)
+			       (run "branch" "-m" old new))))
 		   (list #\k "削除する"
 			 #'(lambda () (xygit-delete-branch repo))))))))
 
 (defun xygit-read-start (repo commit)
   (xygit-read-ref "Start point: " repo '("refs/heads" "refs/remotes" "refs/tags") (or commit "HEAD")))
 
+;;; 作るときは、Magit の既定と同じく、起点、名前の順に聞く。
+
+(defun xygit-head-branch (repo)
+  "いまのブランチを返す。ブランチから切り離されていれば nil。"
+  (xygit-output-line repo '("symbolic-ref" "--short" "-q" "HEAD")))
+
+(defun xygit-local-branches (repo)
+  ;; :short は、同じ名前のタグがあると heads/ が付く
+  (let ((out (xygit-output repo '("for-each-ref" "--format=%(refname:lstrip=2)" "refs/heads"))))
+    (and out (xygit-lines out))))
+
+(defun xygit-ref-remote (repo ref &optional (remotes (xygit-remotes repo)))
+  "REF が リモート/ブランチ の形なら、そのリモートを返す。"
+  (find-if #'(lambda (r)
+	       (and (> (length ref) (1+ (length r)))
+		    (string= (concat r "/") (subseq ref 0 (1+ (length r))))))
+	   remotes))
+
+(defun xygit-remote-branch-name (repo ref)
+  "REF がリモートのブランチなら、リモートの名前を除いた部分を返す。"
+  (let ((remote (and (member ref (xygit-refs repo "refs/remotes") :test #'string=)
+		     (xygit-ref-remote repo ref))))
+    (and remote
+	 (subseq ref (1+ (length remote))))))
+
+(defun xygit-check-new-branch (repo name locals)
+  "NAME を新しいブランチの名前に使えなければエラーにする。"
+  (xygit-check-ref name)
+  (when (member name locals :test #'string=)
+    (plain-error "ブランチ ~A は、すでにあります" name))
+  (unless (eql 0 (xygit-run repo (list "check-ref-format" (concat "refs/heads/" name))))
+    (plain-error "ブランチの名前に使えません: ~A" name))
+  name)
+
+(defun xygit-read-new-branch (repo prompt commit)
+  "起点と新しいブランチの名前を聞き、(名前 起点) を多値で返す。COMMIT はカーソルのところの
+コミットで、あれば起点の初期値にする。"
+  (let ((start (xygit-read-ref prompt repo '("refs/heads" "refs/remotes" "refs/tags")
+			       (or commit (xygit-head-branch repo) "HEAD")))
+	(locals (xygit-local-branches repo)))
+    (unless (eql 0 (xygit-run repo (list "rev-parse" "-q" "--verify" (concat start "^{commit}"))))
+      (plain-error "起点が見つかりません: ~A" start))
+    (let ((name (xygit-remote-branch-name repo start)))
+      (values (xygit-check-new-branch
+	       repo
+	       (read-string "Name for new branch: "
+			    :default (if (member name locals :test #'equal) "" (or name "")))
+	       locals)
+	      start))))
+
+(defun xygit-read-local-branch (repo)
+  "切り替える先を聞く。候補は、いまのもの以外の手元のブランチと、同じ名前のものが手元に
+ないリモートのブランチ。"
+  (let* ((locals (xygit-local-branches repo))
+	 (remotes (xygit-remotes repo))
+	 (refs (append (remove (xygit-head-branch repo) locals :test #'equal)
+		       (remove-if #'(lambda (ref)
+				      (let ((remote (xygit-ref-remote repo ref remotes)))
+					(and remote
+					     (member (subseq ref (1+ (length remote))) locals
+						     :test #'string=))))
+				  (xygit-refs repo "refs/remotes")))))
+    (unless refs
+      (plain-error "切り替えられるブランチが、ほかにありません"))
+    (xygit-check-ref (completing-read "Checkout branch: " refs :must-match t))))
+
+(defun xygit-read-rename (repo)
+  "名前を変えるブランチと新しい名前を聞き、多値で返す。"
+  (let* ((current (xygit-head-branch repo))
+	 (locals (xygit-local-branches repo))
+	 ;; 最初のコミットの前は、いまのブランチが一覧に出ない
+	 (all (if (and current (not (member current locals :test #'string=)))
+		  (cons current locals)
+		locals)))
+    (unless all
+      (plain-error "ブランチがありません"))
+    (let ((old (xygit-check-ref (completing-read "Rename branch: " all
+						 :must-match t :default (or current "")))))
+      (values old
+	      (xygit-check-new-branch
+	       repo (read-string (format nil "Rename ~A to: " old) :default old) all)))))
+
 (defun xygit-checkout (repo ref)
   (let ((locals (xygit-refs repo "refs/heads"))
-	(remote (find-if #'(lambda (r)
-			     (and (> (length ref) (1+ (length r)))
-				  (string= (concat r "/") (subseq ref 0 (1+ (length r))))))
-			 (xygit-remotes repo))))
+	(remote (xygit-ref-remote repo ref)))
     (xygit-save-repo-buffers repo)
     (cond ((member ref locals :test #'string=)
 	   (xygit-start-and-refresh repo (list "checkout" ref "--")))
