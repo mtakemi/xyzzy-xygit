@@ -54,6 +54,12 @@
   "状態の画面を開くときに、リポジトリの保存していないファイルをどうするか。
 :ask なら確認し、t なら保存し、nil なら何もしない。")
 
+(defvar *xygit-commit-diff* t
+  "nil でなければ、コミットメッセージの画面を開いたとき、コミットする差分も表示する。")
+
+(defvar *xygit-commit-diff-limit* 3000
+  "変更がこの行数より多ければ、自動ではファイルの一覧だけを表示する。nil なら制限しない。")
+
 (defvar *xygit-mode-hook* nil)
 (defvar *xygit-commit-mode-hook* nil)
 
@@ -1346,7 +1352,7 @@ non-nil。選んだ範囲に変更がなければ nil を返す。"
   (diff nil))	; :hunk のファイルの差分
 
 (defvar-local xygit-repo nil)
-(defvar-local xygit-view nil)	; :status :log :commit :diff :blame :stashes
+(defvar-local xygit-view nil)	; :status :log :commit :diff :commit-diff :blame :stashes
 (defvar-local xygit-data nil)	; 画面に出すデータ (xygit-view による)
 (defvar-local xygit-items nil)
 (defvar-local xygit-toggled nil)	; 既定と違う開閉にしたもののキー
@@ -1793,7 +1799,7 @@ non-nil。選んだ範囲に変更がなければ nil を返す。"
   "コミットや差分の画面で、空白の違いを無視するかを切り替える。"
   (interactive)
   ;; 状態の画面の差分は、ステージなどで適用するので、元のままでないといけない
-  (unless (member xygit-view '(:commit :diff))
+  (unless (member xygit-view '(:commit :diff :commit-diff))
     (plain-error "コミットか差分の画面で実行してください"))
   (let ((*xygit-ignore-space* (not xygit-ignore-space)))
     (setq xygit-data (funcall xygit-loader))
@@ -1900,6 +1906,7 @@ non-nil。選んだ範囲に変更がなければ nil を返す。"
        (set-buffer (other-buffer buffer))
        (bury-buffer buffer)))
     (:blame (xygit-quit-blame))
+    (:commit-diff (xygit-quit-commit-diff))
     (t (xygit-quit-to-origin))))
 
 (defun xygit-quit-to-origin ()
@@ -1951,7 +1958,8 @@ non-nil。選んだ範囲に変更がなければ nil を返す。"
   "リポジトリを変えたあとに、画面と、開いているファイルを更新する。"
   (xygit-revert-buffers repo)
   ;; スタッシュの番号は、増減するとずれる。一覧が古いと、別のものを消してしまう
-  (dolist (buffer (list (xygit-view-buffer repo :stashes) (xygit-status-buffer repo)))
+  (dolist (buffer (list (xygit-view-buffer repo :stashes) (xygit-view-buffer repo :commit-diff)
+			(xygit-status-buffer repo)))
     (when buffer
       (with-set-buffer
 	(save-excursion
@@ -3200,12 +3208,13 @@ C-c ^ n / p で次・前の競合へ移り、C-c ^ o / t / b で、こちら・�
   (setq *xygit-commit-mode-map* (make-sparse-keymap))
   (define-key *xygit-commit-mode-map* '(#\C-c #\C-c) 'xygit-commit-finish)
   (define-key *xygit-commit-mode-map* '(#\C-c #\C-k) 'xygit-commit-cancel)
+  (define-key *xygit-commit-mode-map* '(#\C-c #\C-d) 'xygit-commit-show-diff)
   (define-key *xygit-commit-mode-map* '(#\C-x #\C-s) 'xygit-commit-save)
   (define-key *xygit-commit-mode-map* #\C-g 'xygit-cancel))
 
 (defun xygit-commit-mode ()
   "コミットメッセージを書くモード。C-c C-c でコミットし、C-c C-k で中止する。C-x C-s で、
-書きかけを保存する。"
+書きかけを保存する。C-c C-d で、コミットする差分を表示する。"
   (interactive)
   (kill-all-local-variables)
   (setq buffer-mode 'xygit-commit-mode)
@@ -3412,6 +3421,7 @@ SCRIPT は、最後に XYGIT-OK を出力する。"
     (if buffer
 	(progn
 	  (pop-to-buffer buffer t)
+	  (xygit-auto-show-commit-diff)
 	  (message "書きかけのコミットメッセージがあります~:[ (オプションは、書き始めたときのままです)~;~]"
 		   (equal options xygit-commit-options)))
       (progn
@@ -3431,7 +3441,7 @@ SCRIPT は、最後に XYGIT-OK を出力する。"
 	      xygit-commit-saved (and draft t))
 	(set-buffer-fileio-encoding *encoding-utf8n*)
 	(insert (or draft message-text) "\n" *xygit-scissors* "\n"
-		"# C-c C-c でコミット、C-c C-k で中止、C-x C-s で書きかけを保存\n#\n"
+		"# C-c C-c でコミット、C-c C-k で中止、C-x C-s で書きかけを保存、C-c C-d で差分を表示\n#\n"
 		(format nil "# ブランチ: ~A~%~{# オプション: ~A~%~}#~%"
 			(or (xygit-status-head status) "(なし)") options))
 	(dolist (e (let ((staged (xygit-entries status :staged)))
@@ -3450,10 +3460,111 @@ SCRIPT は、最後に XYGIT-OK を出力する。"
 	  (when (scan-buffer *xygit-scissors*)
 	    (set-text-attribute (point) (point-max) 'xygit :foreground 15)))
 	(set-buffer-modified-p nil)
+	(xygit-auto-show-commit-diff)
 	(message "~A" (cond (draft "保存した書きかけを戻しました")
 			    (problem (format nil "保存した書きかけを読めませんでした: ~A"
 					     (xygit-first-line problem)))
 			    (t "C-c C-c でコミット、C-c C-k で中止")))))))
+
+;;; コミットする差分
+
+(defun xygit-commit-diff-arguments (repo options)
+  "OPTIONS を付けた git commit でコミットされる差分を出す、git diff の引数を返す。"
+  (let* ((parent (if (member "--amend" options :test #'string=) "HEAD^" "HEAD"))
+	 (base (if (eql 0 (xygit-run repo (list "rev-parse" "-q" "--verify" parent)))
+		   parent
+		 ;; 最初のコミットには親がないので、空のツリーと比べる
+		 (or (xygit-output-line repo '("hash-object" "-t" "tree" "--stdin"))
+		     (error "コミットする差分を調べられません")))))
+    (cond ((member "--only" options :test #'string=)
+	   (list base "HEAD"))
+	  ((member "--all" options :test #'string=)
+	   (list base))
+	  (t
+	   (list "--cached" base)))))
+
+(defun xygit-diff-summary (repo args)
+  "差分の、変更した行の数と、ファイルごとの行の数を書いた文字列を多値で返す。"
+  (let* ((total 0)
+	 (out (or (xygit-output repo (append '("diff" "--numstat") (xygit-view-diff-options)
+					     args '("--")))
+		  (error "コミットする差分を調べられません")))
+	 (files (mapcar #'(lambda (line)
+			    (if (string-match "^\\([0-9]+\\)\t\\([0-9]+\\)\t\\(.*\\)$" line)
+				(let ((added (match-string 1))
+				      (removed (match-string 2))
+				      (path (match-string 3)))
+				  (incf total (+ (parse-integer added) (parse-integer removed)))
+				  (format nil "~A  +~A -~A" (xygit-display-path path) added removed))
+			      ;; バイナリは、行の数の代わりに - が出る
+			      (substitute-string line "^-\t-\t" "")))
+			(xygit-lines out))))
+    (values total (format nil "~{~A~%~}" files))))
+
+(defun xygit-load-commit-diff (repo options limit)
+  "コミットする差分を読み込む。変更が LIMIT 行より多ければ、ファイルの一覧だけにする。"
+  (let ((args (xygit-commit-diff-arguments repo options))
+	(title (cond ((member "--only" options :test #'string=)
+		      "直前のコミットの差分 (メッセージだけを直します)")
+		     ((member "--amend" options :test #'string=)
+		      "コミットする差分 (直前のコミットを含む)")
+		     (t "コミットする差分"))))
+    (multiple-value-bind (lines summary)
+	(and limit (xygit-diff-summary repo args))
+      (if (and lines (> lines limit))
+	  (list :title title
+		:text (format nil "変更が ~D 行あるので、ファイルの一覧だけを表示します。~%メッセージの画面で C-c C-d を押すと、すべて表示します。~%~%~A"
+			      lines summary))
+	(xygit-load-diff repo title args)))))
+
+(defun xygit-show-commit-diff (limit)
+  "カレントバッファのメッセージでコミットする差分を、別のウィンドウに表示する。"
+  (let ((origin (selected-buffer))
+	(repo xygit-repo)
+	(options xygit-commit-options)
+	(diff nil))
+    (save-excursion
+      (setq diff (xygit-show repo :commit-diff "xygit-commit-diff"
+			     #'(lambda () (xygit-load-commit-diff repo options limit))))
+      (setq xygit-origin-buffer origin))
+    (pop-to-buffer diff t)
+    (goto-char (point-min))
+    (pop-to-buffer origin t)))
+
+(defun xygit-auto-show-commit-diff ()
+  "設定してあれば、コミットする差分を表示する。表示できなくても、コミットはできるようにする。"
+  (when *xygit-commit-diff*
+    (handler-case
+	(xygit-show-commit-diff *xygit-commit-diff-limit*)
+      (error (c)
+	(xygit-log-command '("diff") 1 (si:*condition-string c))))))
+
+(defun xygit-commit-show-diff ()
+  "コミットする差分を、別のウィンドウに表示する。多くても、すべて表示する。"
+  (interactive)
+  (unless (and xygit-repo (eq buffer-mode 'xygit-commit-mode))
+    (plain-error "コミットメッセージの画面ではありません"))
+  (xygit-show-commit-diff nil))
+
+(defun xygit-quit-commit-diff ()
+  "コミットする差分を閉じて、メッセージの画面に移る。"
+  (let ((diff (selected-buffer))
+	(origin xygit-origin-buffer)
+	(status (xygit-status-buffer xygit-repo)))
+    (when status
+      (set-buffer status))
+    (delete-buffer diff)
+    (when (and origin (not (deleted-buffer-p origin)))
+      (pop-to-buffer origin t))))
+
+(defun xygit-close-commit-buffers (repo buffer conf)
+  "メッセージの画面 BUFFER と差分の画面を消す。そのどちらかにいれば、ウィンドウを CONF に戻す。"
+  (let ((buffers (list buffer (xygit-view-buffer repo :commit-diff))))
+    (when (member (selected-buffer) buffers)
+      (ignore-errors (set-window-configuration conf)))
+    (dolist (b buffers)
+      (when (and b (not (deleted-buffer-p b)))
+	(delete-buffer b)))))
 
 (defun xygit-commit-message-text ()
   (save-excursion
@@ -3486,10 +3597,8 @@ SCRIPT は、最後に XYGIT-OK を出力する。"
 			     ;; git が動いている間に保存したかもしれない
 			     (setq saved (save-excursion
 					   (set-buffer buffer)
-					   xygit-commit-saved))
-			     (when (eq buffer (selected-buffer))
-			       (ignore-errors (set-window-configuration conf)))
-			     (delete-buffer buffer))
+					   xygit-commit-saved)))
+			   (xygit-close-commit-buffers repo buffer conf)
 			   (when saved
 			     (handler-case
 				 (progn
@@ -3517,8 +3626,7 @@ SCRIPT は、最後に XYGIT-OK を出力する。"
 	  (saved xygit-commit-saved)
 	  (buffer (selected-buffer)))
       (set-buffer-modified-p nil)
-      (ignore-errors (set-window-configuration conf))
-      (delete-buffer buffer)
+      (xygit-close-commit-buffers xygit-repo buffer conf)
       (message "コミットをやめました~:[~; (保存した書きかけは、次に戻ります)~]" saved))))
 
 ;;; 過去のコミットに混ぜる
