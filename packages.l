@@ -11,7 +11,7 @@
 ("description" . "xyzzy 0.2.2.300 以降 (派生版) の拡張 xygit")
 ("packages"
  (("name" . "xygit")
-  ("version" . "1.1.0")
+  ("version" . "1.0.2")
   ("time" . 4007691005)
   ("description" . "xyzzy で Git を操作する画面 (Emacs の Magit を参考にしたもの)")
   ("category" "Development")
