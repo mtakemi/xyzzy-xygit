@@ -981,15 +981,17 @@
 		 (xygit-send-script job *xygit-answer-script*
 				    (xygit-job-directory job) answer)))))))
 
-(defun xygit-start-and-refresh (repo args &optional message-text on-success)
-  "git を実行し、終わったら画面を更新して結果を表示する。"
+(defun xygit-start-and-refresh (repo args &optional message-text on-success note)
+  "git を実行し、終わったら画面を更新して結果を表示する。NOTE は、成功したときに呼び、代わりに
+表示する文字列か nil を返す関数。"
   (xygit-start repo args
 	       #'(lambda (ok text)
 		   (when (and ok on-success)
 		     (funcall on-success))
 		   (xygit-after-change repo)
 		   (cond (ok
-			  (message "git ~A: 終わりました" (car args)))
+			  (message "~A" (or (and note (funcall note))
+					    (format nil "git ~A: 終わりました" (car args)))))
 			 ((string-match "^中止しました\n" text)
 			  (message "git ~A を中止しました" (car args)))
 			 (t
@@ -1488,6 +1490,8 @@ non-nil。選んだ範囲に変更がなければ nil を返す。"
 	  (xygit-insert (concat "<" (fifth line) ">") :author)
 	  (insert "\n"))
       (insert (first line) "\n")))
+  (unless (getf data :lines)
+    (insert "コミットがありません\n"))
   (when (getf data :more)
     (xygit-insert "(+ でさらに表示)" :hash)
     (insert "\n")))
@@ -2937,42 +2941,101 @@ C-c ^ n / p で次・前の競合へ移り、C-c ^ o / t / b で、こちら・�
 (defun xygit-read-key ()
   (read-char *keyboard*))
 
-(defun xygit-menu (title items)
-  "ITEMS ((キー 説明 関数) ...) を表示し、押されたキーの関数を呼ぶ。"
+(defvar *xygit-options* nil
+  "メニューで選んだ、git に渡すオプションのリスト。メニューの関数を呼ぶ間だけ値がある。")
+
+(defun xygit-option-p (option)
+  (and (member option *xygit-options* :test #'string=) t))
+
+(defun xygit-options-text (options)
+  "確認の文面に付ける、OPTIONS の説明。なければ空の文字列。"
+  (format nil "~@[~%~%オプション: ~{~A~^ ~}~]" options))
+
+(defun xygit-render-menu (title items switches chosen)
+  (setq buffer-read-only nil)
+  (erase-buffer (selected-buffer))
+  (clear-all-text-attributes)
+  (xygit-insert title :section)
+  (insert "\n")
+  (dolist (x switches)
+    (let ((on (cdr (assoc x chosen))))
+      (insert " ")
+      (xygit-insert (format nil "~A~A" (first x) (second x)) :key)
+      (insert (if on " [*] " " [ ] ") (third x) " (")
+      (xygit-insert (or on (fourth x)) (and on :added))
+      (insert ")\n")))
+  (dolist (x items)
+    (insert " ")
+    (xygit-insert (string (first x)) :key)
+    (insert "  " (second x) "\n"))
+  (goto-char (point-min))
+  (set-buffer-modified-p nil))
+
+(defun xygit-toggle-switch (switch chosen)
+  "SWITCH のオンとオフを切り替えた CHOSEN を返す。= で終わるオプションは、オンにするときに
+値を聞く。空ならオフのまま。"
+  (if (assoc switch chosen)
+      (remove switch chosen :key #'car)
+    (let* ((option (fourth switch))
+	   (value (if (string-match "=$" option)
+		      (read-string (concat option " ") :default "")
+		    nil)))
+      (if (equal value "")
+	  chosen
+	(acons switch (concat option (or value "")) chosen)))))
+
+(defun xygit-menu (title items &optional switches)
+  "ITEMS ((キー 説明 関数) ...) を表示し、押されたキーの関数を呼ぶ。SWITCHES は、2 つのキーで
+切り替えるオプション ((1 つ目のキー 2 つ目のキー 説明 オプション) ...)。選んだものは、
+関数を呼ぶ間 *xygit-options* に入れる。次に開いたときは、すべてオフに戻る。"
   (let ((conf (current-window-configuration))
 	(buffer (selected-buffer))
 	(menu (get-buffer-create *xygit-menu-buffer*))
 	(choice nil)
+	(chosen nil)
+	(notice nil)
 	(*xygit-reading* t))
     (unwind-protect
 	(progn
-	  (pop-to-buffer menu (- (min (+ (length items) 3) 16)))
+	  (pop-to-buffer menu (- (min (+ (length items) (length switches) 3) 16)))
 	  (setq need-not-save t)
-	  (setq buffer-read-only nil)
-	  (erase-buffer menu)
-	  (clear-all-text-attributes)
-	  (xygit-insert title :section)
-	  (insert "\n")
-	  (dolist (x items)
-	    (insert " ")
-	    (xygit-insert (string (first x)) :key)
-	    (insert "  " (second x) "\n"))
-	  (goto-char (point-min))
-	  (set-buffer-modified-p nil)
-	  (refresh-screen)
-	  (message "キーを押してください (q か C-g で中止)")
-	  (let ((c (xygit-read-key)))
-	    (setq choice (find c items :key #'first))
-	    (unless (or choice (member c '(#\q #\C-g #\ESC)))
-	      (message "~A は使えません" c)
-	      (ding))))
+	  (loop
+	    (xygit-render-menu title items switches chosen)
+	    (refresh-screen)
+	    (message "~A" (or notice
+			      (if switches
+				  "キーを押してください (- などで始まるものはオプションの切り替え、q か C-g で中止)"
+				"キーを押してください (q か C-g で中止)")))
+	    (setq notice nil)
+	    (let ((c (xygit-read-key)))
+	      (unless (find c switches :key #'first)
+		(setq choice (find c items :key #'first))
+		(unless (or choice (member c '(#\q #\C-g #\ESC)))
+		  (message "~A は使えません" c)
+		  (ding))
+		(return))
+	      (message "~A" c)
+	      (let* ((d (xygit-read-key))
+		     (switch (find-if #'(lambda (x) (and (eql (first x) c) (eql (second x) d)))
+				      switches)))
+		(cond (switch
+		       (setq chosen (xygit-toggle-switch switch chosen)))
+		      ((member d '(#\C-g #\ESC))
+		       (return))
+		      (t
+		       (setq notice (format nil "~A~A は使えません" c d))
+		       (ding)))))))
       (set-window-configuration conf)
       (set-buffer buffer)
       (delete-buffer menu))
     (unless choice
       (quit))
     (clear-message)
-    (let ((*xygit-reading* nil))
+    (let ((*xygit-reading* nil)
+	  (*xygit-options* (mapcan #'(lambda (x)
+				       (let ((on (assoc x chosen)))
+					 (and on (list (cdr on)))))
+				   switches)))
       (funcall (third choice)))))
 
 (defun xygit-dispatch ()
@@ -2995,7 +3058,7 @@ C-c ^ n / p で次・前の競合へ移り、C-c ^ o / t / b で、こちら・�
   n p  次・前の項目            M-n M-p  次・前の見出し
   g    更新                    q    閉じる
 
-コマンド (続けてキーを押す)
+コマンド (続けてキーを押す。オプションは、-a のように押して切り替える)
   c  コミット      b  ブランチ      l  ログ          d  差分
   P  プッシュ      F  プル          f  フェッチ      z  スタッシュ
   m  マージ        r  リベース      t  タグ          X  リセット
@@ -3169,6 +3232,13 @@ C-c ^ n / p で次・前の競合へ移り、C-c ^ o / t / b で、こちら・�
 (add-hook '*query-kill-buffer-hook* 'xygit-commit-query-kill)
 (add-hook '*query-kill-xyzzy-hook* 'xygit-commit-query-kill-xyzzy)
 
+(defvar *xygit-commit-switches*
+  '((#\- #\a "追跡しているファイルの変更を、すべて含める" "--all")
+    (#\- #\e "変更がなくてもコミットする" "--allow-empty")
+    (#\- #\n "フックを動かさない" "--no-verify")
+    (#\- #\R "作者と日付を、いまのものにする (直すときだけ)" "--reset-author")
+    (#\+ #\s "Signed-off-by を付ける" "--signoff")))
+
 (defun xygit-commit-menu ()
   (interactive)
   (let ((repo xygit-repo)
@@ -3183,20 +3253,28 @@ C-c ^ n / p で次・前の競合へ移り、C-c ^ o / t / b で、こちら・�
 					(or commit "過去のコミット"))
 			    #'(lambda () (xygit-commit-fixup repo commit)))
 		      (list #\w "直前のコミットのメッセージだけを直す"
-			    #'(lambda () (xygit-commit-amend repo '("--amend" "--only"))))))))
+			    #'(lambda () (xygit-commit-amend repo '("--amend" "--only")))))
+		*xygit-commit-switches*)))
 
 (defun xygit-commit-start (repo)
   (let* ((data (xygit-load-status repo))
 	 (status (getf data :status))
 	 (merging (string-match "^マージ" (or (getf data :operation) "")))
-	 (options nil))
+	 (options *xygit-options*)
+	 (all (xygit-option-p "--all")))
+    ;; git は、新しいコミットではエラーにする
+    (when (xygit-option-p "--reset-author")
+      (plain-error "--reset-author は、直前のコミットを直すときだけ使えます"))
     (when (xygit-entries status :unmerged)
       (plain-error "競合しているファイルがあります。解決してステージしてください"))
     (unless (or (xygit-entries status :staged)
-		(getf data :operation))
-      (if (and (xygit-entries status :unstaged)
+		(and all (xygit-entries status :unstaged))
+		(getf data :operation)
+		(xygit-option-p "--allow-empty"))
+      (if (and (not all)
+	       (xygit-entries status :unstaged)
 	       (yes-or-no-p "ステージした変更がありません。~%追跡しているファイルの変更を、すべてコミットしますか?"))
-	  (setq options '("--all"))
+	  (setq options (cons "--all" options))
 	(plain-error "コミットする変更がありません")))
     (xygit-commit-edit repo options
 		       (if merging
@@ -3218,6 +3296,11 @@ C-c ^ n / p で次・前の競合へ移り、C-c ^ o / t / b で、こちら・�
 
 (defun xygit-commit-amend (repo options)
   (xygit-check-pushed repo)
+  ;; メッセージだけを直すとき (--only) は、--all と一緒に使えない
+  (setq options (append options
+			(if (member "--only" options :test #'string=)
+			    (remove "--all" *xygit-options* :test #'string=)
+			  *xygit-options*)))
   (let ((message-text (or (xygit-output repo '("log" "-1" "--format=%B"))
 			  (plain-error "まだコミットがありません"))))
     (xygit-commit-edit repo options (concat (string-right-trim "\n" message-text) "\n")
@@ -3225,7 +3308,7 @@ C-c ^ n / p で次・前の競合へ移り、C-c ^ o / t / b で、こちら・�
 
 (defun xygit-commit-extend (repo)
   (xygit-check-pushed repo)
-  (xygit-start-and-refresh repo '("commit" "--amend" "--no-edit")))
+  (xygit-start-and-refresh repo `("commit" "--amend" "--no-edit" ,@*xygit-options*)))
 
 (defun xygit-commit-edit (repo options message-text status &optional merging)
   (let ((conf (current-window-configuration))
@@ -3241,7 +3324,8 @@ C-c ^ n / p で次・前の競合へ移り、C-c ^ o / t / b で、こちら・�
     (if buffer
 	(progn
 	  (pop-to-buffer buffer t)
-	  (message "書きかけのコミットメッセージがあります"))
+	  (message "書きかけのコミットメッセージがあります~:[ (オプションは、書き始めたときのままです)~;~]"
+		   (equal options xygit-commit-options)))
       (progn
 	(setq key (xygit-draft-key repo options status merging))
 	;; 読めなくても、コミットはできるようにする
@@ -3262,8 +3346,14 @@ C-c ^ n / p で次・前の競合へ移り、C-c ^ o / t / b で、こちら・�
 		"# C-c C-c でコミット、C-c C-k で中止、C-x C-s で書きかけを保存\n#\n"
 		(format nil "# ブランチ: ~A~%~{# オプション: ~A~%~}#~%"
 			(or (xygit-status-head status) "(なし)") options))
-	(dolist (e (xygit-entries status (if (member "--all" options :test #'string=)
-					     :unstaged :staged)))
+	(dolist (e (let ((staged (xygit-entries status :staged)))
+		     (if (member "--all" options :test #'string=)
+			 (append (remove-if #'(lambda (e)
+						(find (xygit-entry-path e) (xygit-entries status :unstaged)
+						      :key #'xygit-entry-path :test #'string=))
+					    staged)
+				 (xygit-entries status :unstaged))
+		       staged)))
 	  (insert (format nil "#   ~A  ~A~%"
 			  (or (cdr (assoc (xygit-entry-code e) *xygit-code-names* :test #'string=)) "")
 			  (xygit-display-path (xygit-entry-path e)))))
@@ -3353,6 +3443,9 @@ C-c ^ n / p で次・前の競合へ移り、C-c ^ o / t / b で、こちら・�
   "ステージした変更を COMMIT に混ぜ、それより新しいコミットを作り直す。"
   (unless commit
     (plain-error "混ぜる先のコミットの行で実行してください"))
+  (let ((others (set-difference *xygit-options* '("--all" "--no-verify") :test #'string=)))
+    (when others
+      (plain-error "過去のコミットに混ぜるときは使えません: ~{~A~^ ~}" others)))
   (let* ((hash (or (xygit-output-line repo (list "rev-parse" "-q" "--verify" (concat commit "^{commit}")))
 		   (plain-error "コミットが見つかりません: ~A" commit)))
 	 (parent (xygit-output-line repo (list "rev-parse" "-q" "--verify" (concat hash "^1"))))
@@ -3365,7 +3458,8 @@ C-c ^ n / p で次・前の競合へ移り、C-c ^ o / t / b で、こちら・�
     (when (string/= (or (xygit-output-line repo (list "rev-list" "--merges" "-n1" range)) "") "")
       (plain-error "~A から先にマージコミットがあるので、混ぜられません" commit))
     (let ((options (xygit-commit-all-options
-		    (getf (xygit-load-status repo) :status))))
+		    (getf (xygit-load-status repo) :status)))
+	  (verify (and (xygit-option-p "--no-verify") '("--no-verify"))))
       (xygit-check-pushed repo hash)
       (let ((newer (1- (parse-integer (xygit-output-line repo (list "rev-list" "--count" range)))))
 	    (pending (xygit-pending-fixups repo range)))
@@ -3377,8 +3471,8 @@ C-c ^ n / p で次・前の競合へ移り、C-c ^ o / t / b で、こちら・�
 	  (quit))
 	(xygit-save-repo-buffers repo)
 	(if (zerop newer)
-	    (xygit-start-and-refresh repo `("commit" ,@options "--amend" "--no-edit"))
-	  (xygit-start repo `("commit" ,@options "-m" ,(concat "fixup! " hash))
+	    (xygit-start-and-refresh repo `("commit" ,@options ,@verify "--amend" "--no-edit"))
+	  (xygit-start repo `("commit" ,@options ,@verify "-m" ,(concat "fixup! " hash))
 		       #'(lambda (ok text)
 			   (if ok
 			       (xygit-start-squash repo parent commit)
@@ -3393,6 +3487,8 @@ C-c ^ n / p で次・前の競合へ移り、C-c ^ o / t / b で、こちら・�
 に渡すオプションを返す。"
   (cond ((xygit-entries status :unmerged)
 	 (plain-error "競合しているファイルがあります。解決してステージしてください"))
+	((and (xygit-option-p "--all") (xygit-entries status :unstaged))
+	 '("--all"))
 	((xygit-entries status :staged)
 	 nil)
 	((and (xygit-entries status :unstaged)
@@ -3436,6 +3532,9 @@ C-c ^ n / p で次・前の競合へ移り、C-c ^ o / t / b で、こちら・�
 
 (defun xygit-show-log (repo title args &optional paths)
   (let ((count *xygit-log-count*))
+    (when *xygit-options*
+      (setq title (format nil "~A (~{~A~^ ~})" title *xygit-options*)
+	    args (append *xygit-options* args)))
     (xygit-show repo :log "xygit-log"
 		#'(lambda () (xygit-load-log repo title args count paths)))
     (setq xygit-log-extend
@@ -3461,7 +3560,9 @@ C-c ^ n / p で次・前の競合へ移り、C-c ^ o / t / b で、こちら・�
 				(let ((ref (xygit-read-ref "Log: " repo '("refs/heads" "refs/remotes" "refs/tags"))))
 				  (xygit-show-log repo (concat "ログ: " ref) (list ref)))))
 		      (list #\r "HEAD の移動の記録 (reflog)"
-			    #'(lambda () (xygit-show-log repo "ログ: reflog" '("--no-graph" "-g" "HEAD"))))))))
+			    #'(lambda () (xygit-show-log repo "ログ: reflog" '("--no-graph" "-g" "HEAD")))))
+		'((#\- #\A "作者で絞り込む" "--author=")
+		  (#\- #\F "メッセージで絞り込む" "--grep=")))))
 
 (defun xygit-log ()
   "カレントバッファのリポジトリのログを表示する。"
@@ -3701,16 +3802,21 @@ CURRENT は除く。"
 	 (string-match "^refs/heads/\\(.*\\)$" merge)
 	 (list remote (match-string 1)))))
 
+(defun xygit-start-push (repo args)
+  (xygit-start-and-refresh repo (cons "push" (append *xygit-options* args)) nil nil
+			   (and (xygit-option-p "--dry-run")
+				#'(lambda () "試しただけで、送っていません。結果は $ で確認できます"))))
+
 (defun xygit-push (repo &optional force)
   (let* ((branch (xygit-current-branch repo))
 	 (upstream (xygit-upstream repo))
 	 (remote (if upstream (first upstream) (xygit-read-remote "Push to: " repo)))
 	 (target (if upstream (second upstream) branch)))
-    (unless (yes-or-no-p "~A を ~A/~A に送りますか?~@[~*~%~%強制なので、送り先にだけあるコミットは消えます。~]"
-			 branch remote target force)
+    (unless (yes-or-no-p "~A を ~A/~A に送りますか?~@[~*~%~%強制なので、送り先にだけあるコミットは消えます。~]~A"
+			 branch remote target force (xygit-options-text *xygit-options*))
       (quit))
-    (xygit-start-and-refresh
-     repo (append '("push") (and force '("--force-with-lease")) (unless upstream '("--set-upstream"))
+    (xygit-start-push
+     repo (append (and force '("--force-with-lease")) (unless upstream '("--set-upstream"))
 		  (list remote (format nil "refs/heads/~A:refs/heads/~A" branch target))))))
 
 (defun xygit-push-menu ()
@@ -3723,9 +3829,12 @@ CURRENT は除く。"
 			    #'(lambda ()
 				(let ((remote (xygit-read-remote "Push to: " repo))
 				      (tag (xygit-read-ref "Tag: " repo '("refs/tags"))))
-				  (when (yes-or-no-p "タグ ~A を ~A に送りますか?" tag remote)
-				    (xygit-start-and-refresh
-				     repo (list "push" remote (concat "refs/tags/" tag)))))))))))
+				  (when (yes-or-no-p "タグ ~A を ~A に送りますか?~A" tag remote
+						     (xygit-options-text *xygit-options*))
+				    (xygit-start-push repo (list remote (concat "refs/tags/" tag))))))))
+		'((#\- #\h "フックを動かさない" "--no-verify")
+		  (#\- #\n "試すだけで、送らない" "--dry-run")
+		  (#\- #\T "すべてのタグも送る" "--tags")))))
 
 (defun xygit-pull-menu ()
   (interactive)
@@ -3767,19 +3876,29 @@ CURRENT は除く。"
 				  (when (yes-or-no-p "マージを中止して、始める前に戻しますか?")
 				    (xygit-start-and-refresh repo '("merge" "--abort"))))))))))
 
+(defun xygit-stash-hash (repo)
+  (xygit-output-line repo '("rev-parse" "-q" "--verify" "refs/stash")))
+
 (defun xygit-rebase-menu ()
   (interactive)
   (let ((repo xygit-repo))
     (flet ((run (&rest args)
-	     (xygit-start-and-refresh repo (cons "rebase" args))))
+	     ;; --autostash でしまった変更を戻せなくても、git は成功を返し、スタッシュに残す
+	     (let ((stash (xygit-stash-hash repo)))
+	       (xygit-start-and-refresh
+		repo (cons "rebase" args) nil nil
+		#'(lambda ()
+		    (unless (equal stash (xygit-stash-hash repo))
+		      "しまった変更を戻すと競合するので、スタッシュに残しました (stash@{0})"))))))
       (xygit-menu "リベース"
 		  (list (list #\e "ほかのブランチの上に移す"
 			      #'(lambda ()
 				  (let ((ref (xygit-read-ref "Rebase onto: " repo '("refs/heads" "refs/remotes"))))
-				    (when (yes-or-no-p "~A を ~A の上に移しますか?~%(コミットは作り直されます)"
-						       (xygit-current-branch repo) ref)
+				    (when (yes-or-no-p "~A を ~A の上に移しますか?~%(コミットは作り直されます)~A"
+						       (xygit-current-branch repo) ref
+						       (xygit-options-text *xygit-options*))
 				      (xygit-save-repo-buffers repo)
-				      (run ref)))))
+				      (apply #'run (append *xygit-options* (list ref)))))))
 			(list #\r "続ける (競合を解決してステージしたあと)" #'(lambda () (run "--continue")))
 			(list #\s "いまのコミットを飛ばす"
 			      #'(lambda ()
@@ -3788,7 +3907,8 @@ CURRENT は除く。"
 			(list #\a "中止して、始める前に戻す"
 			      #'(lambda ()
 				  (when (yes-or-no-p "リベースを中止して、始める前に戻しますか?")
-				    (run "--abort")))))))))
+				    (run "--abort")))))
+		  '((#\- #\A "コミットしていない変更を、しまってから戻す (e のとき)" "--autostash"))))))
 
 (defun xygit-sequencer-menu (title command continue-key)
   (let ((repo xygit-repo)

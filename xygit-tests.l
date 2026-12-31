@@ -609,6 +609,150 @@ b" "新しい元のメッセージ"))
   => ("2
 1" "?? new"))
 
+;;; オプション
+
+(deftest xygit-menu-switches ()
+  "オプションを切り替えてから実行する。次に開くとオフに戻る"
+  (with-xygit-tests-repo (:keys '(#\- #\a #\- #\x #\- #\v #\- #\e #\+ #\s #\- #\a #\- #\e #\- #\e #\g
+				  #\g #\- #\v #\g #\- #\C-g)
+			  :read '("日 本" ""))
+    (let ((result nil))
+      (flet ((menu ()
+	       (ed::xygit-menu "t" (list (list #\g "go" #'(lambda () (push ed::*xygit-options* result))))
+			       '((#\- #\a "a" "--all") (#\- #\e "e" "--empty") (#\- #\v "v" "--value=")
+				 (#\+ #\s "s" "--sign")))))
+	(menu) (menu) (menu)
+	(push (handler-case (menu) (quit () :quit)) result))
+      (list (nreverse result) ed::*xygit-options* (find-buffer ed::*xygit-menu-buffer*))))
+  => ((("--empty" "--value=日 本" "--sign") nil nil :quit) nil nil))
+
+(defun xygit-tests--menu-commit (message)
+  "コミットのメニューから MESSAGE でコミットし、終わるまで待つ。"
+  (ed::xygit-commit-menu)
+  (goto-char (point-min))
+  (insert message)
+  (ed::xygit-commit-finish)
+  (xygit-tests--wait))
+
+(deftest xygit-commit-switch-all ()
+  "-a なら、ステージしたものがあっても、すべてをコミットする。+s で署名の行を付ける"
+  (with-xygit-tests-repo (:yes nil :keys '(#\- #\a #\+ #\s #\c))
+    (xygit-tests--commit "1" '("a" "a\n") '("b" "b\n") '("c" "c\n"))
+    (dolist (f '("a" "b" "c")) (xygit-tests--write f "x\n"))
+    (xygit-tests--git "add" "a" "b")
+    (xygit-tests--write "b" "y\n")
+    (xygit-tests--open)
+    (xygit-tests--menu-commit "2")
+    (list (xygit-tests--git "log" "-1" "--format=%B" "--name-only") (xygit-tests--git "status" "--short")))
+  => ("2
+
+Signed-off-by: T <t@example.com>
+
+
+a
+b
+c" ""))
+
+(deftest xygit-commit-switch-empty-and-no-verify ()
+  "-e で空のコミットを作る。-n がなければ、フックで失敗する"
+  (with-xygit-tests-repo (:keys '(#\- #\e #\- #\n #\c #\- #\e #\c))
+    (xygit-tests--commit "1" '("a" "a\n"))
+    (xygit-tests--write ".git/hooks/pre-commit" "#!/bin/sh\nexit 1\n")
+    (xygit-tests--open)
+    (let ((status (selected-buffer)))
+      (xygit-tests--menu-commit "2")
+      (set-buffer status)
+      (xygit-tests--menu-commit "3"))
+    (xygit-tests--git "log" "--format=%s"))
+  => "2
+1")
+
+(deftest xygit-commit-switch-reset-author ()
+  "-R は、直前のコミットを直すときだけ使える。メッセージだけを直すときは、-a を付けない"
+  (with-xygit-tests-repo (:keys '(#\- #\R #\c #\- #\R #\f #\- #\R #\- #\a #\w))
+    (xygit-tests--commit "1" '("a" "a\n"))
+    (xygit-tests--git "commit" "-q" "--amend" "--no-edit" "--author=O <o@example.com>")
+    (xygit-tests--write "a" "x\n")
+    (xygit-tests--open)
+    (let ((new (handler-case (ed::xygit-commit-menu) (error () :error)))
+	  (fixup (progn (xygit-tests--goto " 1")
+			(handler-case (ed::xygit-commit-menu) (error () :error)))))
+      (xygit-tests--menu-commit "new ")
+      (list new fixup (xygit-tests--git "log" "--format=%an %s") (xygit-tests--git "status" "--short"))))
+  => (:error :error "T new 1" " M a"))
+
+(deftest xygit-push-switches ()
+  "-n なら送らない。-h でフックを動かさず、-T でタグも送る"
+  (with-xygit-tests-repo (:keys '(#\- #\h #\- #\n #\p #\p #\- #\h #\- #\T #\p))
+    (let ((remote (string-right-trim "/" (make-temp-file-name nil nil nil t))))
+      (unwind-protect
+	  (flet ((push-and-list ()
+		   (ed::xygit-push-menu)
+		   (xygit-tests--wait)
+		   (xygit-tests--git "ls-remote" "--refs" "origin")))
+	    (xygit-tests--commit "1" '("a" "a\n"))
+	    (xygit-tests--git "tag" "v1")
+	    (xygit-tests--git "init" "-q" "--bare" remote)
+	    (xygit-tests--git "remote" "add" "origin" remote)
+	    (xygit-tests--write ".git/hooks/pre-push" "#!/bin/sh\nexit 1\n")
+	    (xygit-tests--open)
+	    (list (push-and-list) (push-and-list)
+		  (let ((refs (push-and-list)))
+		    (list (and (string-match "refs/heads/main" refs) t)
+			  (and (string-match "refs/tags/v1" refs) t)))))
+	(xygit-tests--delete-tree remote))))
+  => ("" "" (t t)))
+
+(deftest xygit-rebase-autostash ()
+  "-A で変更をしまって移す。戻すと競合するなら、スタッシュに残して知らせる"
+  (with-xygit-tests-repo (:keys '(#\- #\A #\e #\- #\A #\e) :ref '("main" "main"))
+    (xygit-tests--commit "1" '("a" "a\n") '("b" "b\n"))
+    (xygit-tests--git "checkout" "-q" "-b" "topic")
+    (xygit-tests--commit "t" '("t" "t\n"))
+    (xygit-tests--git "checkout" "-q" "main")
+    (xygit-tests--commit "m" '("a" "main\n"))
+    (xygit-tests--git "checkout" "-q" "topic")
+    (xygit-tests--write "b" "x\n")
+    (xygit-tests--open)
+    (let ((status (selected-buffer))
+	  (last nil))
+      (ed::xygit-rebase-menu)
+      (xygit-tests--wait)
+      (let ((first (list (xygit-tests--git "log" "--format=%s") (xygit-tests--git "status" "--short")
+			 (xygit-tests--git "stash" "list" "--format=%gd"))))
+	(xygit-tests--git "checkout" "-q" "b")
+	(xygit-tests--git "checkout" "-q" "main")
+	(xygit-tests--commit "m2" '("b" "main\n"))
+	(xygit-tests--git "checkout" "-q" "topic")
+	(xygit-tests--write "b" "x\n")
+	(set-buffer status)
+	(with-fake-functions ((message (fmt &rest args) (setq last (apply #'format nil fmt args))))
+	  (ed::xygit-rebase-menu)
+	  (xygit-tests--wait))
+	(list first (xygit-tests--git "stash" "list" "--format=%gd")
+	      (and (string-match "スタッシュに残しました" last) t)))))
+  => (("t
+m
+1" " M b" "") "stash@{0}" t))
+
+(deftest xygit-log-switches ()
+  "作者とメッセージで絞り込む。続きを読んでも絞り込んだまま"
+  (with-xygit-tests-repo (:keys '(#\- #\F #\l #\- #\A #\l #\- #\F #\l) :read '("直す" "Other" "none"))
+    (xygit-tests--commit "バグを直す" '("a" "a\n"))
+    (xygit-tests--commit "足す" '("a" "b\n"))
+    (xygit-tests--git "commit" "-q" "--amend" "--no-edit" "--author=Other <o@example.com>")
+    (xygit-tests--open)
+    (let ((status (selected-buffer)))
+      (mapcar #'(lambda (more)
+		  (set-buffer status)
+		  (ed::xygit-log-menu)
+		  (when more (ed::xygit-log-more))
+		  (let ((view (xygit-tests--view)))
+		    (mapcar #'(lambda (s) (and (string-match s view) t))
+			    '("バグを直す" "足す" "コミットがありません"))))
+	      '(t nil nil))))
+  => ((t nil nil) (nil t nil) (nil nil t)))
+
 ;;; 書きかけのメッセージ
 
 (defun xygit-tests--draft-p (kind)
