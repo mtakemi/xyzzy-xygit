@@ -1346,7 +1346,7 @@ non-nil。選んだ範囲に変更がなければ nil を返す。"
   (diff nil))	; :hunk のファイルの差分
 
 (defvar-local xygit-repo nil)
-(defvar-local xygit-view nil)	; :status :log :commit :diff
+(defvar-local xygit-view nil)	; :status :log :commit :diff :blame :stashes
 (defvar-local xygit-data nil)	; 画面に出すデータ (xygit-view による)
 (defvar-local xygit-items nil)
 (defvar-local xygit-toggled nil)	; 既定と違う開閉にしたもののキー
@@ -1470,6 +1470,22 @@ non-nil。選んだ範囲に変更がなければ nil を返す。"
 	  (mapc fn items)))
       (insert "\n"))))
 
+(defun xygit-insert-stash (stash)
+  "STASH (名前 件名 日付) を 1 行で書く。日付はなくてもよい。"
+  (xygit-with-item (:type :stash :value (first stash) :key (list :stash (first stash)))
+    (xygit-insert (first stash) :hash)
+    (when (third stash)
+      (insert " ")
+      (xygit-insert (third stash) :date))
+    (insert " " (or (second stash) "") "\n")))
+
+(defun xygit-render-stashes (data)
+  (xygit-insert (format nil "スタッシュ (~D)" (length data)) :section)
+  (insert "\n\n")
+  (if data
+      (mapc #'xygit-insert-stash data)
+    (insert "スタッシュはありません\n")))
+
 (defun xygit-render-status (data)
   (let* ((status (getf data :status))
 	 (upstream (xygit-status-upstream status)))
@@ -1503,10 +1519,7 @@ non-nil。選んだ範囲に変更がなければ nil を返す。"
     (xygit-insert-section :staged "ステージした変更"
 			  (xygit-entries status :staged) #'xygit-insert-entry)
     (xygit-insert-section :stashes "スタッシュ" (getf data :stashes)
-			  #'(lambda (s)
-			      (xygit-with-item (:type :stash :value (first s) :key (list :stash (first s)))
-				(xygit-insert (first s) :hash)
-				(insert " " (or (second s) "") "\n"))))
+			  #'xygit-insert-stash)
     (xygit-insert-section :unpulled (format nil "~A にあって、まだ取り込んでいないコミット" upstream)
 			  (getf data :unpulled) #'xygit-insert-commit)
     (xygit-insert-section :unpushed (format nil "~A にまだ送っていないコミット" upstream)
@@ -1608,6 +1621,7 @@ non-nil。選んだ範囲に変更がなければ nil を返す。"
 	  (:status (xygit-render-status xygit-data))
 	  (:log (xygit-render-log xygit-data))
 	  (:blame (xygit-render-blame xygit-data))
+	  (:stashes (xygit-render-stashes xygit-data))
 	  (t (xygit-render-commit xygit-data)))
       (setq buffer-read-only t)
       (set-buffer-modified-p nil))
@@ -1837,11 +1851,15 @@ non-nil。選んだ範囲に変更がなければ nil を返す。"
     buffer))
 
 (defun xygit-status-buffer (repo)
+  (xygit-view-buffer repo :status))
+
+(defun xygit-view-buffer (repo view)
+  "REPO の VIEW の画面のバッファを返す。なければ nil。"
   (find-if #'(lambda (b)
 	       (save-excursion
 		 (set-buffer b)
 		 (and (eq buffer-mode 'xygit-mode)
-		      (eq xygit-view :status)
+		      (eq xygit-view view)
 		      (xygit-repo-equal xygit-repo repo))))
 	   (buffer-list)))
 
@@ -1905,7 +1923,8 @@ non-nil。選んだ範囲に変更がなければ nil を返す。"
 (defun xygit-after-change (repo)
   "リポジトリを変えたあとに、画面と、開いているファイルを更新する。"
   (xygit-revert-buffers repo)
-  (let ((buffer (xygit-status-buffer repo)))
+  ;; スタッシュの番号は、増減するとずれる。一覧が古いと、別のものを消してしまう
+  (dolist (buffer (list (xygit-view-buffer repo :stashes) (xygit-status-buffer repo)))
     (when buffer
       (with-set-buffer
 	(save-excursion
@@ -2000,11 +2019,7 @@ non-nil。選んだ範囲に変更がなければ nil を返す。"
 	 (setq xygit-origin-buffer origin)))
       (:uncommitted (plain-error "まだコミットしていない行です"))
       (:stash
-       (let ((stash (xygit-item-value item)))
-	 (xygit-show repo :commit "xygit-commit"
-		     #'(lambda ()
-			 (let ((refs (list (concat stash "^1") stash)))
-			   (xygit-load-diff repo (format nil "スタッシュ ~A" stash) refs refs))))))
+       (xygit-show-stash repo (xygit-item-value item)))
       (:section (xygit-toggle))
       (t (if revisions
 	     (xygit-visit-revision repo item revisions)
@@ -2924,7 +2939,8 @@ C-c ^ n / p で次・前の競合へ移り、C-c ^ o / t / b で、こちら・�
 (defun xygit-discard ()
   "カーソルのところの変更を捨てる。追跡していないファイルは削除する。"
   (interactive)
-  (xygit-check-status)
+  (unless (xygit-stash-at-point)
+    (xygit-check-status))
   (let* ((repo xygit-repo)
 	 (item (xygit-current-item))
 	 (hunk (xygit-current-hunk '(:unstaged :staged))))
@@ -4012,6 +4028,53 @@ CURRENT は除く。"
     (and item (eq (xygit-item-type item) :stash)
 	 (xygit-item-value item))))
 
+(defun xygit-stash-list (repo)
+  "スタッシュを ((名前 件名 日付) ...) で返す。"
+  ;; --date を付けると、%gd が番号ではなく日付になる
+  (let ((out (or (xygit-output repo '("stash" "list" "--format=%gd%x01%gs%x01%cs"))
+		 (error "スタッシュの一覧を読み込めません"))))
+    (mapcar #'(lambda (l) (split-string l (code-char 1) t)) (xygit-lines out))))
+
+(defun xygit-show-stashes (repo)
+  (xygit-show repo :stashes "xygit-stashes" #'(lambda () (xygit-stash-list repo))))
+
+(defun xygit-read-stash (repo)
+  "中身を見るスタッシュを返す。カーソルのところか、1 つしかなければそれ。なければ聞く。"
+  (or (xygit-stash-at-point)
+      (let ((stashes (mapcar #'(lambda (s) (concat (first s) " " (second s)))
+			     (or (xygit-stash-list repo)
+				 (plain-error "スタッシュはありません")))))
+	(car (split-string (if (cdr stashes)
+			       (completing-read "Show stash: " stashes :must-match t
+						:default (car stashes))
+			     (car stashes))
+			   #\SPC)))))
+
+(defun xygit-stash-untracked (repo hash)
+  "スタッシュ HASH に入っている、追跡していなかったファイルの名前のリスト。"
+  ;; 3 つ目の親があれば、そこに入っている
+  (let ((out (xygit-output repo (list "ls-tree" "-r" "-z" "--name-only" (concat hash "^3") "--"))))
+    (and out
+	 (split-string out (code-char 0)))))
+
+(defun xygit-show-stash (repo stash)
+  "STASH の中身を開く。一覧の画面から開いたら、q で一覧に戻る。"
+  (let ((origin (and (eq xygit-view :stashes) (selected-buffer)))
+	;; 番号はずれるので、開いている間はハッシュで指す
+	(hash (or (xygit-output-line repo (list "rev-parse" "-q" "--verify" (concat stash "^{commit}")))
+		  (plain-error "~A がありません (画面が古ければ g で更新)" stash))))
+    (xygit-show repo :commit "xygit-commit"
+		#'(lambda ()
+		    (let* ((refs (list (concat hash "^1") hash))
+			   (data (xygit-load-diff repo (format nil "スタッシュ ~A" stash) refs refs))
+			   (untracked (xygit-stash-untracked repo hash)))
+		      (when untracked
+			(setf (getf data :text)
+			      (format nil "追跡していなかったファイル:~%~{  ~A~%~}"
+				      (mapcar #'xygit-display-path untracked))))
+		      data)))
+    (setq xygit-origin-buffer origin)))
+
 (defun xygit-stash-drop (stash)
   (when (yes-or-no-p "~A を削除しますか?" stash)
     (let ((hash (xygit-output-line xygit-repo (list "rev-parse" stash))))
@@ -4038,7 +4101,10 @@ CURRENT は除く。"
 			(list #\a (format nil "~A を戻す (一覧に残す)" stash)
 			      #'(lambda () (xygit-start-and-refresh repo (list "stash" "apply" stash))))
 			(list #\k (format nil "~A を削除する" stash)
-			      #'(lambda () (xygit-stash-drop stash))))))))
+			      #'(lambda () (xygit-stash-drop stash)))
+			(list #\l "一覧を開く" #'(lambda () (xygit-show-stashes repo)))
+			(list #\v "中身を見る"
+			      #'(lambda () (xygit-show-stash repo (xygit-read-stash repo)))))))))
 
 (defun xygit-tag-menu ()
   (interactive)
