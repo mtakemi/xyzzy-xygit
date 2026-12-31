@@ -3719,6 +3719,8 @@ SCRIPT は、最後に XYGIT-OK を出力する。"
 			     (multiple-value-bind (name start)
 				 (xygit-read-new-branch repo "Create branch from: " commit)
 			       (run "branch" name start))))
+		   (list #\s "まだ送っていないコミットを、新しいブランチに移す"
+			 #'(lambda () (xygit-spin-off repo)))
 		   (list #\m "名前を変える"
 			 #'(lambda ()
 			     (multiple-value-bind (old new)
@@ -3823,6 +3825,45 @@ CURRENT は除く。"
 							   (xygit-other-branches repo current))
 				   (xygit-previous-branch repo current)
 				   "")))))
+
+(defun xygit-spin-off (repo)
+  "いまのブランチの、追跡先にまだないコミットを、新しいブランチに移して切り替える。もとの
+ブランチは、追跡先と分かれたところに戻す。移すコミットがなければ、作って切り替えるだけ。"
+  (let* ((old (xygit-current-branch repo))
+	 (head (or (xygit-output-line repo '("rev-parse" "-q" "--verify" "HEAD"))
+		   (plain-error "まだコミットがありません")))
+	 (upstream (xygit-output-line repo '("rev-parse" "-q" "--verify" "@{upstream}")))
+	 (base (and upstream
+		    (or (xygit-output-line repo (list "merge-base" head upstream))
+			(plain-error "~A と追跡先に、共通のコミットがありません" old))))
+	 (moved (and base
+		     (xygit-lines (or (xygit-output repo (list "log" "--format=%h %s" (concat base ".." head) "--"))
+				      (error "コミットを調べられません"))))))
+    (when (xygit-operation repo)
+      (plain-error "マージやリベースの途中です。終わらせるか、中止してから実行してください"))
+    (let ((new (xygit-check-new-branch repo (read-string "Spin off branch: ")
+				       (xygit-local-branches repo))))
+      (when (and moved
+		 (not (yes-or-no-p "次の ~D 個のコミットを ~A に移し、~A を ~A に戻しますか?~%(コミットしていない変更は、そのまま残ります)~%~{~%  ~A~}"
+				   (length moved) new old (subseq base 0 10)
+				   (xygit-abbreviated-paths moved))))
+	(quit))
+      ;; 新しいブランチは同じコミットを指すので、ファイルは変わらない。もとのブランチは、
+      ;; 切り替えたあとに動かす。途中で失敗しても、コミットはどちらかのブランチに残る
+      (unwind-protect
+	  (progn
+	    (xygit-do repo (list "checkout" "-q" "--no-track" "-b" new))
+	    (when moved
+	      (xygit-do repo (list "branch" "-f" old base))))
+	(xygit-after-change repo))
+      (message "~A"
+	       (cond (moved
+		      (format nil "~D 個のコミットを ~A に移しました (~A を元に戻すには git branch -f ~A ~A)"
+			      (length moved) new old old (subseq head 0 10)))
+		     (upstream
+		      (format nil "~A を作りました。移すコミットは、ありませんでした" new))
+		     (t
+		      (format nil "~A を作りました。~A には追跡先がないので、戻していません" new old)))))))
 
 (defun xygit-read-local-branch (repo commit)
   "手元のブランチか、手元にないリモートのブランチから、切り替える先を聞く。初期値は、カーソルの

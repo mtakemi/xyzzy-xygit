@@ -972,6 +972,67 @@ $x 'y' XYGIT-OK
 	    (xygit-tests--git "log" "-1" "--format=%s" "main"))))
   => (("2" "1" "2") "topic main" "1"))
 
+(defun xygit-tests--branches ()
+  (xygit-tests--git "for-each-ref" "--format=%(HEAD)%(refname:short) %(subject) %(upstream:short)" "refs/heads"))
+
+(deftest xygit-spin-off ()
+  "まだ送っていないコミットを移す。追跡先が進んでいれば、分かれたところに戻す。変更は残る"
+  (with-xygit-tests-repo (:keys '(#\s) :read '("new"))
+    (with-xygit-tests-remote
+      (xygit-tests--commit "remote" '("r" "r\n"))
+      (xygit-tests--git "push" "-q" "-u" "origin" "main")
+      (xygit-tests--git "reset" "-q" "--hard" "HEAD~1")
+      (xygit-tests--commit "2" '("a" "2\n"))
+      (xygit-tests--commit "3" '("b" "3\n"))
+      (xygit-tests--write "a" "staged\n")
+      (xygit-tests--git "add" "a")
+      (xygit-tests--write "b" "unstaged\n")
+      (ed::xygit-branch-menu)
+      (list (xygit-tests--branches) (xygit-tests--git "log" "--format=%s")
+	    (xygit-tests--git "status" "--short"))))
+  => (" main 1 origin/main
+*new 3 " "3
+2
+1" "M  a
+ M b"))
+
+(deftest xygit-spin-off-without-commits ()
+  "追跡先がないときと、移すコミットがないときは、作って切り替えるだけ"
+  (with-xygit-tests-repo (:keys '(#\s #\s) :read '("one" "two"))
+    (with-xygit-tests-remote
+      (xygit-tests--commit "2" '("a" "2\n"))
+      (ed::xygit-branch-menu)
+      (let ((first (xygit-tests--branches)))
+	(xygit-tests--git "checkout" "-q" "main")
+	(xygit-tests--git "push" "-q" "-u" "origin" "main")
+	(ed::xygit-branch-menu)
+	(list first (xygit-tests--branches)))))
+  => (" main 2 
+*one 2 " " main 2 origin/main
+ one 2 
+*two 2 "))
+
+(deftest xygit-spin-off-refused ()
+  "確認で「いいえ」のとき、すでにある名前のとき、マージの途中のときは、何も変えない"
+  (with-xygit-tests-repo (:yes nil :read '("new" "topic" "new"))
+    (with-xygit-tests-remote
+      (xygit-tests--git "branch" "-u" "origin/main")
+      (xygit-tests--git "checkout" "-q" "-b" "topic" "--no-track")
+      (xygit-tests--commit "t" '("t" "t\n"))
+      (xygit-tests--git "checkout" "-q" "main")
+      (xygit-tests--commit "2" '("a" "2\n"))
+      (let ((before (xygit-tests--branches)))
+	(flet ((try ()
+		 (list (handler-case (progn (ed::xygit-spin-off ed::xygit-repo) :ok)
+			 (quit () :quit)
+			 (error () :error))
+		       (string= before (xygit-tests--branches)))))
+	  (list (try) (try)
+		(progn
+		  (xygit-tests--git "merge" "-q" "--no-commit" "--no-ff" "topic")
+		  (try)))))))
+  => ((:quit t) (:error t) (:error t)))
+
 (deftest xygit-pull-elsewhere ()
   "選んだリモートのブランチを、追跡先がなくても取り込む"
   (with-xygit-tests-repo (:keys '(#\e) :ref '("origin/topic"))
