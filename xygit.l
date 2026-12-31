@@ -3721,6 +3721,8 @@ C-c ^ n / p で次・前の競合へ移り、C-c ^ o / t / b で、こちら・�
 			     (multiple-value-bind (old new)
 				 (xygit-read-rename repo)
 			       (run "branch" "-m" old new))))
+		   (list #\u "追跡先 (送り先と取り込み元) を決める"
+			 #'(lambda () (xygit-set-upstream repo)))
 		   (list #\k "削除する"
 			 #'(lambda () (xygit-delete-branch repo))))))))
 
@@ -3880,6 +3882,30 @@ CURRENT は除く。"
 
 ;;; 送受信
 
+(defun xygit-set-upstream (repo)
+  "いまのブランチの追跡先を聞いて決める。空にすると、なくす。"
+  (let* ((branch (xygit-current-branch repo))
+	 (refs (or (xygit-refs repo "refs/remotes")
+		   (plain-error "リモートのブランチがありません。先にフェッチするか、P p で送ってください")))
+	 (current (xygit-output-line repo '("rev-parse" "--abbrev-ref" "--symbolic-full-name" "@{upstream}")))
+	 (ref (completing-read (format nil "~A の追跡先 (空ならなくす): " branch) refs
+			       :default (or current
+					    (find (concat "origin/" branch) refs :test #'string=)
+					    ""))))
+    (cond ((string/= ref "")
+	   (unless (member ref refs :test #'string=)
+	     (plain-error "リモートのブランチではありません: ~A" ref))
+	   (xygit-do repo (list "branch" (concat "--set-upstream-to=" ref) branch)))
+	  (current
+	   (xygit-do repo (list "branch" "--unset-upstream" branch)))
+	  (t
+	   (plain-error "追跡先は、もともとありません")))
+    (xygit-after-change repo)
+    (message (if (string= ref "")
+		 "~A の追跡先をなくしました"
+	       "~A の追跡先を ~A にしました")
+	     branch ref)))
+
 (defun xygit-upstream (repo)
   "いまのブランチの送り先を (リモート ブランチ) で返す。なければ nil。"
   (let* ((branch (xygit-current-branch repo))
@@ -3928,7 +3954,7 @@ CURRENT は除く。"
   (let ((repo xygit-repo))
     (flet ((pull (&rest options)
 	     (unless (xygit-upstream repo)
-	       (plain-error "取り込み元が決まっていません。先に P p で送るか、git branch -u で決めてください"))
+	       (plain-error "取り込み元が決まっていません。先に P p で送るか、b u で決めてください"))
 	     (xygit-save-repo-buffers repo)
 	     (xygit-start-and-refresh repo (cons "pull" options))))
       (xygit-menu "プル"

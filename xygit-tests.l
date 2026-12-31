@@ -886,7 +886,33 @@ m
 $x 'y' XYGIT-OK
 " t nil :error))
 
-;;; 空白
+;;; 追跡先、空白
+
+(defmacro with-xygit-tests-remote (&body body)
+  "main を送ってある origin (変数 remote) のある状態で、状態の画面を開いて BODY を実行する。"
+  `(let ((remote (string-right-trim "/" (make-temp-file-name nil nil nil t))))
+     (unwind-protect
+	 (progn
+	   (xygit-tests--commit "1" '("a" "a\n"))
+	   (xygit-tests--git "init" "-q" "--bare" remote)
+	   (xygit-tests--git "remote" "add" "origin" remote)
+	   (xygit-tests--git "push" "-q" "origin" "main")
+	   (xygit-tests--open)
+	   ,@body)
+       (xygit-tests--delete-tree remote))))
+
+(deftest xygit-set-upstream ()
+  "追跡先を決め、空にするとなくす。リモートのブランチでなければ断る"
+  (with-xygit-tests-repo (:keys '(#\u #\u #\u #\u))
+    (with-xygit-tests-remote
+      (with-xygit-tests-prompts (asked :default "main" "" "")
+	(flet ((try ()
+		 (let ((ok (handler-case (progn (ed::xygit-branch-menu) :ok) (error () :error))))
+		   (list ok (second (car asked))
+			 (xygit-tests--git "for-each-ref" "--format=%(upstream:short)" "refs/heads/main")))))
+	  (list (try) (try) (try) (try))))))
+  => ((:ok "origin/main" "origin/main") (:error "origin/main" "origin/main")
+      (:ok "origin/main" "") (:error "origin/main" "")))
 
 (deftest xygit-ignore-space ()
   "コミットと差分の画面で、空白の違いを無視する。状態の画面では使えない"
