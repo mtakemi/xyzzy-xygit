@@ -3375,6 +3375,9 @@ SCRIPT は、最後に XYGIT-OK を出力する。"
 		      (list #\f (format nil "ステージした変更を ~A に混ぜる (fixup)"
 					(or commit "過去のコミット"))
 			    #'(lambda () (xygit-commit-fixup repo commit)))
+		      (list #\s (format nil "ステージした変更を ~A に混ぜて、メッセージも直す (squash)"
+					(or commit "過去のコミット"))
+			    #'(lambda () (xygit-commit-squash repo commit)))
 		      (list #\w "直前のコミットのメッセージだけを直す"
 			    #'(lambda () (xygit-commit-amend repo '("--amend" "--only")))))
 		*xygit-commit-switches*)))
@@ -3661,13 +3664,17 @@ SCRIPT は、最後に XYGIT-OK を出力する。"
 ;;; 件名ではなくハッシュで指すので、同じ件名のコミットがほかにあっても間違えない。途中で競合
 ;;; しなければ、ファイルの内容は変わらない。
 
+(defun xygit-check-mix-options ()
+  "過去のコミットに混ぜるときに使えないオプションがあれば、エラーにする。"
+  (let ((others (set-difference *xygit-options* '("--all" "--no-verify") :test #'string=)))
+    (when others
+      (plain-error "過去のコミットに混ぜるときは使えません: ~{~A~^ ~}" others))))
+
 (defun xygit-commit-fixup (repo commit)
   "ステージした変更を COMMIT に混ぜ、それより新しいコミットを作り直す。"
   (unless commit
     (plain-error "混ぜる先のコミットの行で実行してください"))
-  (let ((others (set-difference *xygit-options* '("--all" "--no-verify") :test #'string=)))
-    (when others
-      (plain-error "過去のコミットに混ぜるときは使えません: ~{~A~^ ~}" others)))
+  (xygit-check-mix-options)
   (let* ((hash (or (xygit-output-line repo (list "rev-parse" "-q" "--verify" (concat commit "^{commit}")))
 		   (plain-error "コミットが見つかりません: ~A" commit)))
 	 (parent (xygit-output-line repo (list "rev-parse" "-q" "--verify" (concat hash "^1"))))
@@ -4257,6 +4264,8 @@ CURRENT は除く。"
 				     (format nil "~A から後のコミットを、直したり並べ替えたりする" commit)
 				   "まだ送っていないコミットを、直したり並べ替えたりする")
 			      #'(lambda () (xygit-rebase-interactive repo commit)))
+			(list #\w (format nil "~A のメッセージだけを直す" (or commit "選んだコミット"))
+			      #'(lambda () (xygit-reword-commit repo commit)))
 			(list #\r "続ける (競合を解決してステージしたあと)"
 			      #'(lambda ()
 				  (xygit-call-with-rebase-editor #'(lambda () (run "--continue")))))
@@ -4443,6 +4452,7 @@ CURRENT は除く。"
 
 (defvar-local xygit-rebase-plan nil)
 (defvar-local xygit-rebase-message-target nil)	; (リベースの画面 . xygit-step)
+(defvar-local xygit-rebase-message-function nil)	; 決めたら (メッセージ 画面) で呼ぶ関数
 
 (defvar *xygit-step-names*
   '((:pick . "使う") (:reword . "書き直す") (:squash . "まとめる") (:fixup . "混ぜる") (:drop . "捨てる")))
@@ -4546,7 +4556,8 @@ CURRENT は除く。"
 (unless *xygit-rebase-message-mode-map*
   (setq *xygit-rebase-message-mode-map* (make-sparse-keymap))
   (define-key *xygit-rebase-message-mode-map* '(#\C-c #\C-c) 'xygit-rebase-message-finish)
-  (define-key *xygit-rebase-message-mode-map* '(#\C-c #\C-k) 'xygit-rebase-message-cancel))
+  (define-key *xygit-rebase-message-mode-map* '(#\C-c #\C-k) 'xygit-rebase-message-cancel)
+  (define-key *xygit-rebase-message-mode-map* #\C-g 'xygit-cancel))
 
 (defun xygit-check-rebase-ready (repo autostash)
   "リベースを始められる状態かを確かめる。"
@@ -4787,9 +4798,15 @@ C-c C-c 実行  C-c C-k やめる
 	 (text (if squash
 		   (xygit-group-text repo (xygit-step-group step))
 		 (xygit-step-message repo step)))
-	 (conf (current-window-configuration))
 	 (target (cons (selected-buffer) step)))
-    (pop-to-buffer (create-new-buffer (format nil "*xygit-rebase-message: ~A*" (xygit-step-short step))) t)
+    (xygit-open-rebase-message repo (xygit-step-short step) text #'xygit-rebase-decide-message)
+    (setq xygit-rebase-message-target target)
+    (message "~:[~;まとめたあとの~]メッセージを書いて、C-c C-c で決定、C-c C-k で中止" squash)))
+
+(defun xygit-open-rebase-message (repo name text fn)
+  "TEXT を直す画面を開く。C-c C-c を押すと、FN を (メッセージ 画面) で呼ぶ。画面は FN が閉じる。"
+  (let ((conf (current-window-configuration)))
+    (pop-to-buffer (create-new-buffer (format nil "*xygit-rebase-message: ~A*" name)) t)
     (kill-all-local-variables)
     (setq buffer-mode 'xygit-rebase-message-mode)
     (setq mode-name "Git Rebase Message")
@@ -4797,35 +4814,39 @@ C-c C-c 実行  C-c C-k やめる
     (setq need-not-save t)
     (setq auto-save nil)
     (set-buffer-fileio-encoding *encoding-utf8n*)
-    (setq xygit-rebase-message-target target
+    (setq xygit-repo repo
+	  xygit-rebase-message-function fn
 	  xygit-commit-configuration conf)
     (insert text)
     (goto-char (point-min))
-    (set-buffer-modified-p nil)
-    (message "~:[~;まとめたあとの~]メッセージを書いて、C-c C-c で決定、C-c C-k で中止" squash)))
+    (set-buffer-modified-p nil)))
 
-(defun xygit-rebase-message-close ()
-  "メッセージの画面を消して、リベースの画面に戻る。"
-  (let ((conf xygit-commit-configuration)
-	(origin (car xygit-rebase-message-target))
-	(buffer (selected-buffer)))
-    (ignore-errors (set-window-configuration conf))
-    (delete-buffer buffer)
-    (unless (deleted-buffer-p origin)
-      (set-buffer origin))))
+(defun xygit-close-rebase-message (buffer)
+  "メッセージの画面を消す。表示していれば、開く前のウィンドウに戻す。"
+  (unless (deleted-buffer-p buffer)
+    (let ((conf (buffer-local-value buffer 'xygit-commit-configuration)))
+      (when (eq buffer (selected-buffer))
+	(ignore-errors (set-window-configuration conf)))
+      (delete-buffer buffer))))
 
 (defun xygit-rebase-message-finish ()
-  "書いたメッセージに決めて、リベースの画面に戻る。まだ実行はしない。"
+  "書いたメッセージに決める。"
   (interactive)
-  (unless xygit-rebase-message-target
+  (unless xygit-rebase-message-function
     (plain-error "メッセージの画面ではありません"))
-  (let ((text (or (xygit-commit-message-text)
-		  (plain-error "コミットメッセージが空です")))
-	(origin (car xygit-rebase-message-target))
+  (funcall xygit-rebase-message-function
+	   (or (xygit-commit-message-text)
+	       (plain-error "コミットメッセージが空です"))
+	   (selected-buffer)))
+
+(defun xygit-rebase-decide-message (text buffer)
+  "対話的なリベースの画面に戻って、メッセージを TEXT に決める。まだ実行はしない。"
+  (let ((origin (car xygit-rebase-message-target))
 	(step (cdr xygit-rebase-message-target)))
     (when (deleted-buffer-p origin)
       (plain-error "リベースの画面がありません。C-c C-k で閉じてください"))
-    (xygit-rebase-message-close)
+    (xygit-close-rebase-message buffer)
+    (set-buffer origin)
     (if (eq (xygit-step-action step) :squash)
 	(setf (xygit-step-members step) (xygit-group-members (xygit-step-group step))
 	      (xygit-step-text step) text)
@@ -4841,12 +4862,12 @@ C-c C-c 実行  C-c C-k やめる
 		    "メッセージを決めました (実行は C-c C-c)"))))
 
 (defun xygit-rebase-message-cancel ()
-  "メッセージを変えずに、リベースの画面に戻る。"
+  "メッセージを変えずに、元の画面に戻る。"
   (interactive)
   (when (or (not (buffer-modified-p (selected-buffer)))
 	    (yes-or-no-p "書いたメッセージを捨てますか?"))
     (set-buffer-modified-p nil)
-    (xygit-rebase-message-close)))
+    (xygit-close-rebase-message (selected-buffer))))
 
 (defun xygit-delete-rebase-buffer (buffer)
   "リベースの画面を消す。表示していれば、開く前の画面に戻る。"
@@ -4905,31 +4926,39 @@ C-c C-c 実行  C-c C-k やめる
     (when orphan
       (xygit-rebase-render (xygit-step-hash orphan))
       (plain-error "~A には、上に混ぜる先のコミットがありません" (xygit-step-short orphan)))
-    (unless (and (string= (xygit-plan-head plan) (xygit-head-hash repo))
-		 (equal (xygit-plan-branch plan)
-			(xygit-output-line repo '("symbolic-ref" "--short" "-q" "HEAD"))))
-      (plain-error "画面を開いたあとに、ブランチが変わりました。C-c C-k で閉じて、開き直してください"))
+    (xygit-check-plan-head repo plan)
     (xygit-check-rebase-ready repo (xygit-plan-autostash plan))
     (xygit-check-pushed repo (nth changed (xygit-plan-hashes plan)))
     (unless (yes-or-no-p "~A" (xygit-rebase-question plan changed))
       (quit))
     (xygit-save-repo-buffers repo)
-    (xygit-write-rebase-files repo (xygit-rebase-files repo steps))
-    (let ((stash (xygit-stash-hash repo)))
-      (xygit-call-with-rebase-editor
-       #'(lambda ()
-	   (xygit-start repo (append '("rebase" "-i")
-				     (and (xygit-plan-autostash plan) '("--autostash"))
-				     (list (or (xygit-plan-base plan) "--root")))
-			#'(lambda (ok text)
-			    (xygit-rebase-finished repo buffer plan stash ok text))))))))
+    (xygit-start-plan repo plan #'(lambda () (xygit-delete-rebase-buffer buffer)))))
 
-(defun xygit-rebase-finished (repo buffer plan stash ok text)
+(defun xygit-check-plan-head (repo plan)
+  "PLAN を作ったあとに、ブランチが変わっていないかを確かめる。"
+  (unless (and (string= (xygit-plan-head plan) (xygit-head-hash repo))
+	       (equal (xygit-plan-branch plan)
+		      (xygit-output-line repo '("symbolic-ref" "--short" "-q" "HEAD"))))
+    (plain-error "画面を開いたあとに、ブランチが変わりました。C-c C-k で閉じて、開き直してください")))
+
+(defun xygit-start-plan (repo plan close)
+  "PLAN のとおりにリベースする。始められたら、終わるか止まったときに CLOSE を呼ぶ。"
+  (xygit-write-rebase-files repo (xygit-rebase-files repo (xygit-plan-steps plan)))
+  (let ((stash (xygit-stash-hash repo)))
+    (xygit-call-with-rebase-editor
+     #'(lambda ()
+	 (xygit-start repo (append '("rebase" "-i")
+				   (and (xygit-plan-autostash plan) '("--autostash"))
+				   (list (or (xygit-plan-base plan) "--root")))
+		      #'(lambda (ok text)
+			  (xygit-rebase-finished repo close plan stash ok text)))))))
+
+(defun xygit-rebase-finished (repo close plan stash ok text)
   "対話的なリベースの git が終わったときに呼ばれる。"
   (let ((stopped (and (not ok) (xygit-operation repo))))
     ;; 始められなかったら、直してもう一度実行できるように、画面を残す
     (when (or ok stopped)
-      (xygit-delete-rebase-buffer buffer))
+      (funcall close))
     (xygit-after-change repo)
     (cond (ok
 	   (message "リベースしました (元に戻すには git reset --keep ~A)~:[~; しまった変更を戻すと競合するので、スタッシュに残しました (stash@{0})~]"
@@ -4945,6 +4974,91 @@ C-c C-c 実行  C-c C-k やめる
 			  (t
 			   (format nil "リベースできませんでした: ~A ($ で確認)" (xygit-error-summary text)))))
 	   (ding)))))
+
+;;; 1 つのコミットだけを直す近道
+
+(defun xygit-reword-commit (repo commit)
+  "COMMIT のメッセージだけを直し、それより新しいコミットを作り直す。"
+  (unless commit
+    (plain-error "直すコミットの行で実行してください"))
+  (when (xygit-operation repo)
+    (plain-error "マージやリベースの途中です。終わらせるか、中止してから実行してください"))
+  ;; ファイルの内容は変わらないので、コミットしていない変更は、しまっても必ず戻せる
+  (let* ((plan (xygit-make-plan repo commit t))
+	 (step (car (xygit-plan-steps plan))))
+    (if (string= (xygit-step-hash step) (xygit-plan-head plan))
+	(let ((*xygit-options* nil))
+	  (xygit-commit-amend repo '("--amend" "--only")))
+      (progn
+	(xygit-check-pushed repo (xygit-step-hash step))
+	(let ((old (xygit-step-message repo step)))
+	  (xygit-open-rebase-message
+	   repo (xygit-step-short step) old
+	   #'(lambda (text buffer)
+	       (when (string= text old)
+		 (plain-error "メッセージは変わっていません (やめるなら C-c C-k)"))
+	       (xygit-check-plan-head repo plan)
+	       (when (and (xygit-entries (getf (xygit-load-status repo) :status) :staged)
+			  (not (yes-or-no-p "ステージした変更は、終わったあと、ステージしていない変更に戻ります。~%続けますか?")))
+		 (quit))
+	       (xygit-save-repo-buffers repo)
+	       (setf (xygit-step-action step) :reword
+		     (xygit-step-text step) text)
+	       (xygit-start-plan repo plan #'(lambda () (xygit-close-rebase-message buffer))))))
+	(message "メッセージを直して、C-c C-c で実行、C-c C-k で中止 (新しい ~D 個のコミットも作り直します)"
+		 (1- (length (xygit-plan-steps plan))))))))
+
+(defun xygit-commit-squash (repo commit)
+  "ステージした変更を COMMIT に混ぜて、メッセージも直す。"
+  (unless commit
+    (plain-error "混ぜる先のコミットの行で実行してください"))
+  (xygit-check-mix-options)
+  (when (xygit-operation repo)
+    (plain-error "マージやリベースの途中です。終わらせるか、中止してから実行してください"))
+  (let* ((plan (xygit-make-plan repo commit t))
+	 (step (car (xygit-plan-steps plan)))
+	 (hash (xygit-step-hash step))
+	 (options (append (xygit-commit-all-options (getf (xygit-load-status repo) :status))
+			  (and (xygit-option-p "--no-verify") '("--no-verify")))))
+    (if (string= hash (xygit-plan-head plan))
+	(let ((*xygit-options* options))
+	  (xygit-commit-amend repo '("--amend")))
+      (progn
+	(xygit-check-pushed repo hash)
+	(xygit-open-rebase-message
+	 repo (xygit-step-short step) (xygit-step-message repo step)
+	 #'(lambda (text buffer)
+	     (xygit-check-plan-head repo plan)
+	     (xygit-save-repo-buffers repo)
+	     (xygit-start repo `("commit" ,@options "-m" ,(concat "fixup! " hash))
+			  #'(lambda (ok output)
+			      (if ok
+				  (xygit-start-squash-plan repo hash text buffer)
+				(progn
+				  (xygit-after-change repo)
+				  (message "混ぜる変更をコミットできませんでした: ~A ($ で確認)"
+					   (xygit-error-summary output))
+				  (ding)))))))
+	(message "混ぜたあとのメッセージを書いて、C-c C-c で実行、C-c C-k で中止 (新しい ~D 個のコミットも作り直します)"
+		 (1- (length (xygit-plan-steps plan))))))))
+
+(defun xygit-start-squash-plan (repo hash text buffer)
+  "最後のコミットを HASH のコミットに混ぜ、メッセージを TEXT にする。"
+  (handler-case
+      (let* ((plan (xygit-make-plan repo hash t))
+	     (steps (xygit-plan-steps plan))
+	     (first (car steps))
+	     (new (car (last steps))))
+	(setf (xygit-step-action new) :squash
+	      (xygit-step-text new) text
+	      (xygit-step-members new) (xygit-group-members (list first new))
+	      (xygit-plan-steps plan) (list* first new (butlast (cdr steps))))
+	(xygit-start-plan repo plan #'(lambda () (xygit-close-rebase-message buffer))))
+    ;; タイマーから呼ばれるので、エラーは自分で知らせる
+    (error (c)
+      (xygit-after-change repo)
+      (message "混ぜられませんでした。変更は、最後のコミット (fixup!) に入っています: ~A" c)
+      (ding))))
 
 ;;; 無視するファイル
 

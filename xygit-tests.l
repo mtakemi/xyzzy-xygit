@@ -2405,6 +2405,135 @@ zero" "## main" :status nil nil nil))
 ")) (("todo" . "pick 2
 "))))
 
+;;; 1 つのコミットだけを直す近道
+
+(defun xygit-tests--shortcut (menu string text)
+  "最近のコミットの STRING の行で MENU を開き、メッセージを TEXT にして終わるまで待つ。
+入力の画面にあったメッセージを返す。"
+  (xygit-tests--open)
+  (xygit-tests--goto "最近のコミット")
+  (scan-buffer string)
+  (funcall menu)
+  (prog1 (ed::xygit-commit-message-text)
+    (erase-buffer (selected-buffer))
+    (insert text)
+    (funcall (lookup-keymap (if (eq buffer-mode 'ed::xygit-commit-mode)
+				ed::*xygit-commit-mode-map*
+			      ed::*xygit-rebase-message-mode-map*)
+			    '(#\C-c #\C-c)))
+    (xygit-tests--wait)))
+
+(deftest xygit-reword-commit ()
+  "過去のコミットのメッセージだけを直す。コミットしていない変更は残る。最新のものも直せる"
+  (with-xygit-tests-repo (:keys '(#\w #\- #\A #\w))
+    (dolist (n '("zero" "one" "two"))
+      (xygit-tests--commit n (list n "x\n")))
+    (xygit-tests--write "one" "y\n")
+    (let* ((tree (xygit-tests--git "rev-parse" "HEAD^{tree}"))
+	   (old (xygit-tests--shortcut #'ed::xygit-rebase-menu " one" "一\n\n#1"))
+	   (buffers (count-if #'(lambda (b) (string-match "message" (buffer-name b))) (buffer-list)))
+	   (log (xygit-tests--log)))
+      ;; 最新のコミットでは、ステージしたものを混ぜずに、そのまま残す
+      (xygit-tests--git "add" "one")
+      (let ((last (xygit-tests--shortcut #'ed::xygit-rebase-menu " two" "二")))
+	(list old buffers log last (xygit-tests--log)
+	      (string= tree (xygit-tests--git "rev-parse" "HEAD^{tree}"))
+	      (xygit-tests--git "status" "--short")))))
+  => ("one
+" 0 "two/一
+
+#1/zero/" "two
+" "二/一
+
+#1/zero/" t "M  one"))
+
+(deftest xygit-reword-commit-refused ()
+  "変えていないか、ステージした変更があって断ったら、何もせずに画面を残す"
+  (with-xygit-tests-repo (:keys '(#\w #\w))
+    (dolist (n '("zero" "one" "two"))
+      (xygit-tests--commit n (list n "x\n")))
+    (let* ((head (xygit-tests--git "rev-parse" "HEAD"))
+	   (none (progn
+		   (xygit-tests--open)
+		   (goto-char (point-min))
+		   (xygit-tests--error #'ed::xygit-rebase-menu)))
+	   (same (progn
+		   (xygit-tests--goto "最近のコミット")
+		   (scan-buffer " one")
+		   (ed::xygit-rebase-menu)
+		   (xygit-tests--error #'ed::xygit-rebase-message-finish)))
+	   (staged (progn
+		     (insert "x")
+		     (xygit-tests--write "one" "y\n")
+		     (xygit-tests--git "add" "one")
+		     (with-fake-functions ((yes-or-no-p (&rest args) nil))
+		       (xygit-tests--error #'ed::xygit-rebase-message-finish)))))
+      (list (and (string-match "コミットの行で" none) t)
+	    (and (string-match "変わっていません" same) t)
+	    staged (xygit-tests--view)
+	    (string= head (xygit-tests--git "rev-parse" "HEAD")) (xygit-tests--git "status" "--short"))))
+  => (t t :quit "xone
+" t "M  one"))
+
+(deftest xygit-commit-squash ()
+  "ステージした変更を過去のコミットに混ぜて、メッセージも直す。ほかの変更は残る。最新のものにも混ぜられる"
+  (with-xygit-tests-repo (:keys '(#\s #\- #\a #\s))
+    (dolist (n '("zero" "one" "two"))
+      (xygit-tests--commit n (list n "x\n")))
+    (xygit-tests--write "new" "n\n")
+    (xygit-tests--git "add" "new")
+    (xygit-tests--write "zero" "y\n")
+    (let* ((old (xygit-tests--shortcut #'ed::xygit-commit-menu " one" "一と新規\n\n#1"))
+	   (first (list (xygit-tests--log) (xygit-tests--git "show" "--format=" "--name-only" "HEAD~1")
+			(xygit-tests--git "status" "--short"))))
+      (xygit-tests--shortcut #'ed::xygit-commit-menu " two" "二")
+      (list old first (xygit-tests--log) (xygit-tests--git "show" "--format=" "--name-only" "HEAD")
+	    (xygit-tests--git "status" "--short"))))
+  => ("one
+" ("two/一と新規
+
+#1/zero/" "new
+one" " M zero") "二/一と新規
+
+#1/zero/" "two
+zero" ""))
+
+(deftest xygit-commit-squash-conflict ()
+  "混ぜる途中で競合しても、r r で続けると、決めたメッセージになる"
+  (with-xygit-tests-repo (:keys '(#\s #\r #\r))
+    (xygit-tests--commit "zero" '("z" "z\n"))
+    (xygit-tests--commit "one" '("a" "one\n"))
+    (xygit-tests--commit "two" '("a" "two\n"))
+    (xygit-tests--write "a" "three\n")
+    (xygit-tests--git "add" "a")
+    (xygit-tests--shortcut #'ed::xygit-commit-menu " one" "一\n\n#1")
+    (flet ((resolve (text)
+	     (let ((during (xygit-tests--operation)))
+	       (xygit-tests--write "a" text)
+	       (xygit-tests--git "add" "a")
+	       (ed::xygit-rebase-menu)
+	       (xygit-tests--wait)
+	       during)))
+      (list (resolve "1\n") (resolve "2\n") (xygit-tests--operation) (xygit-tests--log)
+	    (xygit-tests--git "show" "HEAD~1:a") (xygit-tests--git "show" "HEAD:a"))))
+  => ("リベース" "リベース" nil "two/一
+
+#1/zero/" "1" "2"))
+
+(deftest xygit-commit-squash-refused ()
+  "ステージした変更がないときと、使えないオプションがあるときは断る"
+  (with-xygit-tests-repo (:keys '(#\s #\- #\e #\s))
+    (dolist (n '("zero" "one" "two"))
+      (xygit-tests--commit n (list n "x\n")))
+    (flet ((try ()
+	     (xygit-tests--open)
+	     (xygit-tests--goto "最近のコミット")
+	     (scan-buffer " one")
+	     (xygit-tests--error #'ed::xygit-commit-menu)))
+      (mapcar #'(lambda (text regexp) (and (string-match regexp text) t))
+	      (list (try) (try)) '("コミットする変更がありません" "使えません: --allow-empty"))))
+  => (t t))
+
 ;;; ファイルの過去の版
 
 (defun xygit-tests--blob ()
