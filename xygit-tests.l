@@ -886,7 +886,7 @@ m
 $x 'y' XYGIT-OK
 " t nil :error))
 
-;;; 追跡先、空白
+;;; 追跡先、送り先、空白
 
 (defmacro with-xygit-tests-remote (&body body)
   "main を送ってある origin (変数 remote) のある状態で、状態の画面を開いて BODY を実行する。"
@@ -913,6 +913,36 @@ $x 'y' XYGIT-OK
 	  (list (try) (try) (try) (try))))))
   => ((:ok "origin/main" "origin/main") (:error "origin/main" "origin/main")
       (:ok "origin/main" "") (:error "origin/main" "")))
+
+(deftest xygit-push-elsewhere ()
+  "選んだところに送り、追跡先は変えない。手元のブランチを追跡していても、それは書き換えない"
+  (with-xygit-tests-repo (:keys '(#\e #\o #\p) :ref '("other" "main" "main2"))
+    (with-xygit-tests-remote
+      (xygit-tests--git "checkout" "-q" "-b" "topic" "--track" "main")
+      (xygit-tests--commit "2" '("a" "b\n"))
+      (dotimes (i 3)
+	(ed::xygit-push-menu)
+	(xygit-tests--wait))
+      (list (mapcar #'(lambda (b)
+			(xygit-tests--git "log" "-1" "--format=%s" (concat "refs/remotes/origin/" b)))
+		    '("other" "main2" "topic"))
+	    (xygit-tests--git "for-each-ref" "--format=%(refname:short) %(upstream:short)" "refs/heads/topic")
+	    (xygit-tests--git "log" "-1" "--format=%s" "main"))))
+  => (("2" "1" "2") "topic main" "1"))
+
+(deftest xygit-pull-elsewhere ()
+  "選んだリモートのブランチを、追跡先がなくても取り込む"
+  (with-xygit-tests-repo (:keys '(#\e) :ref '("origin/topic"))
+    (with-xygit-tests-remote
+      (xygit-tests--git "checkout" "-q" "-b" "topic")
+      (xygit-tests--commit "2" '("b" "b\n"))
+      (xygit-tests--git "push" "-q" "origin" "topic")
+      (xygit-tests--git "checkout" "-q" "main")
+      (ed::xygit-pull-menu)
+      (xygit-tests--wait)
+      (xygit-tests--git "log" "--format=%s")))
+  => "2
+1")
 
 (deftest xygit-ignore-space ()
   "コミットと差分の画面で、空白の違いを無視する。状態の画面では使えない"

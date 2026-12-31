@@ -3920,17 +3920,41 @@ CURRENT は除く。"
 			   (and (xygit-option-p "--dry-run")
 				#'(lambda () "試しただけで、送っていません。結果は $ で確認できます"))))
 
+(defun xygit-push-branch (repo branch remote target &optional force options)
+  "確認してから、BRANCH を REMOTE の TARGET に送る。"
+  (unless (yes-or-no-p "~A を ~A/~A に送りますか?~@[~*~%(~A では、まだ見たことのないブランチです。なければ作ります)~]~@[~*~%~%強制なので、送り先にだけあるコミットは消えます。~]~A"
+		       branch remote target
+		       (not (member (concat remote "/" target) (xygit-refs repo "refs/remotes")
+				    :test #'string=))
+		       remote force (xygit-options-text *xygit-options*))
+    (quit))
+  (xygit-start-push
+   repo (append (and force '("--force-with-lease")) options
+		(list remote (format nil "refs/heads/~A:refs/heads/~A" branch target)))))
+
 (defun xygit-push (repo &optional force)
   (let* ((branch (xygit-current-branch repo))
 	 (upstream (xygit-upstream repo))
-	 (remote (if upstream (first upstream) (xygit-read-remote "Push to: " repo)))
-	 (target (if upstream (second upstream) branch)))
-    (unless (yes-or-no-p "~A を ~A/~A に送りますか?~@[~*~%~%強制なので、送り先にだけあるコミットは消えます。~]~A"
-			 branch remote target force (xygit-options-text *xygit-options*))
-      (quit))
-    (xygit-start-push
-     repo (append (and force '("--force-with-lease")) (unless upstream '("--set-upstream"))
-		  (list remote (format nil "refs/heads/~A:refs/heads/~A" branch target))))))
+	 ;; 手元のブランチを追跡しているとき (.) は、そこに送ると、そのブランチを書き換えてしまう
+	 (to (and upstream (string/= (first upstream) ".") upstream)))
+    (xygit-push-branch repo branch
+		       (if to (first to) (xygit-read-remote "Push to: " repo))
+		       (if to (second to) branch)
+		       force
+		       (unless upstream '("--set-upstream")))))
+
+(defun xygit-push-elsewhere (repo branch)
+  "BRANCH を、選んだリモートのブランチに送る。追跡先は変えない。"
+  (let* ((remote (xygit-read-remote "Push to: " repo))
+	 (names (mapcan #'(lambda (ref)
+			    (and (equal (xygit-ref-remote repo ref (list remote)) remote)
+				 (list (subseq ref (1+ (length remote))))))
+			(xygit-refs repo "refs/remotes")))
+	 (target (xygit-check-ref (completing-read (format nil "~A のブランチ: " remote) names
+						   :default branch))))
+    (unless (eql 0 (xygit-run repo (list "check-ref-format" (concat "refs/heads/" target))))
+      (plain-error "ブランチの名前に使えません: ~A" target))
+    (xygit-push-branch repo branch remote target)))
 
 (defun xygit-push-menu ()
   (interactive)
@@ -3938,6 +3962,14 @@ CURRENT は除く。"
     (xygit-menu "プッシュ"
 		(list (list #\p "いまのブランチを送る" #'(lambda () (xygit-push repo)))
 		      (list #\f "強制的に送る (--force-with-lease)" #'(lambda () (xygit-push repo t)))
+		      (list #\e "いまのブランチを、送り先を選んで送る"
+			    #'(lambda () (xygit-push-elsewhere repo (xygit-current-branch repo))))
+		      (list #\o "ほかのブランチを、送り先を選んで送る"
+			    #'(lambda ()
+				(xygit-push-elsewhere
+				 repo (xygit-check-ref
+				       (completing-read "Push branch: " (xygit-local-branches repo) :must-match t
+							:default (or (xygit-head-branch repo) ""))))))
 		      (list #\t "タグを 1 つ送る"
 			    #'(lambda ()
 				(let ((remote (xygit-read-remote "Push to: " repo))
@@ -3956,11 +3988,21 @@ CURRENT は除く。"
 	     (unless (xygit-upstream repo)
 	       (plain-error "取り込み元が決まっていません。先に P p で送るか、b u で決めてください"))
 	     (xygit-save-repo-buffers repo)
-	     (xygit-start-and-refresh repo (cons "pull" options))))
+	     (xygit-start-and-refresh repo (cons "pull" options)))
+	   (pull-from (option)
+	     (let* ((ref (xygit-read-ref "Pull from: " repo '("refs/remotes")))
+		    (remote (or (xygit-ref-remote repo ref)
+				(plain-error "リモート/ブランチ の形で入力してください: ~A" ref))))
+	       (xygit-save-repo-buffers repo)
+	       (xygit-start-and-refresh
+		repo (list "pull" option remote
+			   (concat "refs/heads/" (subseq ref (1+ (length remote)))))))))
       (xygit-menu "プル"
 		  (list (list #\p "取り込む (早送りできるときだけ)" #'(lambda () (pull "--ff-only")))
 			(list #\m "取り込んでマージする" #'(lambda () (pull "--no-rebase")))
-			(list #\r "取り込んでリベースする" #'(lambda () (pull "--rebase"))))))))
+			(list #\r "取り込んでリベースする" #'(lambda () (pull "--rebase")))
+			(list #\e "取り込み元を選んで、マージする" #'(lambda () (pull-from "--no-rebase")))
+			(list #\E "取り込み元を選んで、リベースする" #'(lambda () (pull-from "--rebase"))))))))
 
 (defun xygit-fetch-menu ()
   (interactive)
