@@ -3043,24 +3043,131 @@ C-c ^ n / p で次・前の競合へ移り、C-c ^ o / t / b で、こちら・�
 
 (defvar-local xygit-commit-options nil)
 (defvar-local xygit-commit-configuration nil)
+(defvar-local xygit-commit-key nil)	; 書きかけの種類。xygit-draft-key を参照
+(defvar-local xygit-commit-saved nil)	; 書きかけのファイルがあれば t
 
 (defvar *xygit-commit-mode-map* nil)
 (unless *xygit-commit-mode-map*
   (setq *xygit-commit-mode-map* (make-sparse-keymap))
   (define-key *xygit-commit-mode-map* '(#\C-c #\C-c) 'xygit-commit-finish)
   (define-key *xygit-commit-mode-map* '(#\C-c #\C-k) 'xygit-commit-cancel)
+  (define-key *xygit-commit-mode-map* '(#\C-x #\C-s) 'xygit-commit-save)
   (define-key *xygit-commit-mode-map* #\C-g 'xygit-cancel))
 
 (defun xygit-commit-mode ()
-  "コミットメッセージを書くモード。C-c C-c でコミットし、C-c C-k で中止する。"
+  "コミットメッセージを書くモード。C-c C-c でコミットし、C-c C-k で中止する。C-x C-s で、
+書きかけを保存する。"
   (interactive)
   (kill-all-local-variables)
   (setq buffer-mode 'xygit-commit-mode)
   (setq mode-name "Git Commit")
   (use-keymap *xygit-commit-mode-map*)
+  ;; 本体に確認させると、ファイル名を付けて保存させようとする。閉じるときと終了するときの
+  ;; 確認は、xygit-commit-query-kill で行う
   (setq need-not-save t)
   (setq auto-save nil)
   (run-hooks '*xygit-commit-mode-hook*))
+
+;;; 書きかけのメッセージ
+;;;
+;;; .git (作業ツリーごとのもの) の xygit-draft-* に置く。COMMIT_EDITMSG は git が上書きする
+;;; ので使わない。1 行目が xygit-draft-key の値で、残りがメッセージ。
+
+(defun xygit-draft-key (repo options status merging)
+  "書きかけの種類を \"種類\" か \"種類 ハッシュ\" で返す。直前のコミットを直しているときと、
+マージの途中のものは、同じコミットを直すとき、同じマージのときにだけ戻す。"
+  (cond ((member "--amend" options :test #'string=)
+	 (format nil "amend ~A" (xygit-status-oid status)))
+	(merging
+	 (format nil "merge ~A" (or (xygit-output-line repo '("rev-parse" "-q" "--verify" "MERGE_HEAD"))
+				    "")))
+	(t "commit")))
+
+(defun xygit-draft-name (key)
+  (concat "xygit-draft-" (subseq key 0 (position #\SPC key))))
+
+(defun xygit-draft-file (repo key)
+  "手元の REPO で、書きかけを置くファイルの名前を返す。"
+  (let ((file (concat (string-right-trim "/" (or (xygit-repo-git-dir repo)
+						 (xygit-output-line repo '("rev-parse" "--absolute-git-dir"))
+						 (error "リポジトリを開けません")))
+		      "/" (xygit-draft-name key))))
+    (unless (si:shift-jis-string-p file)
+      (error "Shift_JIS にない文字を含む場所には保存できません~%~A" file))
+    file))
+
+(defun xygit-draft-script (repo key script)
+  "離れた REPO で、書きかけのファイルを $f として SCRIPT を実行し、出力 (バイト列) を返す。"
+  (let ((output (xygit-prefetch-output
+		 repo
+		 (format nil "f=$(git rev-parse --git-path ~A) || exit 1~%~A~%"
+			 (xygit-draft-name key) script))))
+    ;; 終了コードは受け取れないので、最後まで動いたかを印で調べる
+    (unless (and output (string-match "XYGIT-OK\n\\'" output))
+      (error "~A~%書きかけのメッセージのファイルを扱えませんでした" (xygit-repo-file-name repo "")))
+    (subseq output 0 (match-beginning 0))))
+
+(defun xygit-write-draft (repo key text)
+  (let ((bytes (xygit-encode (concat key "\n" text))))
+    (if (eq (xygit-repo-kind repo) :local)
+	(xygit-write-bytes (xygit-draft-file repo key) bytes)
+      (xygit-draft-script repo key
+			  (format nil "base64 -d > \"$f\" <<'XYGIT_EOF' && echo XYGIT-OK~%~A~%XYGIT_EOF"
+				  (string-right-trim "\n" (si:base64-encode bytes)))))))
+
+(defun xygit-read-draft (repo key)
+  "KEY の書きかけのメッセージを返す。なければ nil。"
+  (let* ((bytes (if (eq (xygit-repo-kind repo) :local)
+		    (let ((file (xygit-draft-file repo key)))
+		      (if (file-exist-p file) (xygit-read-bytes file) ""))
+		  (xygit-draft-script repo key
+				      "if [ -f \"$f\" ]; then cat \"$f\" || exit 1; fi; echo XYGIT-OK")))
+	 (end (position #\LFD bytes)))
+    (and end
+	 (string= (subseq bytes 0 end) key)
+	 (xygit-decode (subseq bytes (1+ end))))))
+
+(defun xygit-delete-draft (repo key)
+  (if (eq (xygit-repo-kind repo) :local)
+      (delete-file (xygit-draft-file repo key) :if-does-not-exist :skip)
+    (xygit-draft-script repo key "rm -f \"$f\" && echo XYGIT-OK")))
+
+(defun xygit-commit-save ()
+  "書きかけのメッセージを保存する。次にコミットの画面を開いたときに戻る。空なら、保存して
+あるものを消す。"
+  (interactive)
+  (unless (and xygit-repo (eq buffer-mode 'xygit-commit-mode))
+    (plain-error "コミットメッセージの画面ではありません"))
+  (let ((text (xygit-commit-message-text)))
+    (if text
+	(xygit-write-draft xygit-repo xygit-commit-key text)
+      (xygit-delete-draft xygit-repo xygit-commit-key))
+    (setq xygit-commit-saved (and text t))
+    (set-buffer-modified-p nil)
+    (message (if text
+		 "書きかけのメッセージを保存しました (コミットは C-c C-c)"
+	       "メッセージが空なので、保存した書きかけを消しました")))
+  t)
+
+(defun xygit-commit-query-kill ()
+  "カレントバッファが書きかけのメッセージなら、保存するかを確認する。nil なら閉じない。"
+  (when (and (eq buffer-mode 'xygit-commit-mode)
+	     xygit-repo
+	     (buffer-modified-p (selected-buffer))
+	     (yes-no-or-cancel-p "~A~%書きかけのコミットメッセージを保存しますか?"
+				 (buffer-name (selected-buffer))))
+    (xygit-commit-save))
+  t)
+
+(defun xygit-commit-query-kill-xyzzy ()
+  "xyzzy を終了するときに、すべての書きかけのメッセージについて確認する。"
+  (dolist (b (buffer-list) t)
+    (save-excursion
+      (set-buffer b)
+      (xygit-commit-query-kill))))
+
+(add-hook '*query-kill-buffer-hook* 'xygit-commit-query-kill)
+(add-hook '*query-kill-xyzzy-hook* 'xygit-commit-query-kill-xyzzy)
 
 (defun xygit-commit-menu ()
   (interactive)
@@ -3081,6 +3188,7 @@ C-c ^ n / p で次・前の競合へ移り、C-c ^ o / t / b で、こちら・�
 (defun xygit-commit-start (repo)
   (let* ((data (xygit-load-status repo))
 	 (status (getf data :status))
+	 (merging (string-match "^マージ" (or (getf data :operation) "")))
 	 (options nil))
     (when (xygit-entries status :unmerged)
       (plain-error "競合しているファイルがあります。解決してステージしてください"))
@@ -3091,10 +3199,10 @@ C-c ^ n / p で次・前の競合へ移り、C-c ^ o / t / b で、こちら・�
 	  (setq options '("--all"))
 	(plain-error "コミットする変更がありません")))
     (xygit-commit-edit repo options
-		       (if (string-match "^マージ" (or (getf data :operation) ""))
+		       (if merging
 			   (or (xygit-merge-message repo) "")
 			 "")
-		       status)))
+		       status merging)))
 
 (defun xygit-merge-message (repo)
   (let ((name (xygit-output-line repo '("name-rev" "--name-only" "--no-undefined" "MERGE_HEAD"))))
@@ -3119,28 +3227,39 @@ C-c ^ n / p で次・前の競合へ移り、C-c ^ o / t / b で、こちら・�
   (xygit-check-pushed repo)
   (xygit-start-and-refresh repo '("commit" "--amend" "--no-edit")))
 
-(defun xygit-commit-edit (repo options message-text status)
+(defun xygit-commit-edit (repo options message-text status &optional merging)
   (let ((conf (current-window-configuration))
 	(buffer (find-if #'(lambda (b)
 			     (save-excursion
 			       (set-buffer b)
 			       (and (eq buffer-mode 'xygit-commit-mode)
 				    (xygit-repo-equal xygit-repo repo))))
-			 (buffer-list))))
+			 (buffer-list)))
+	(key nil)
+	(draft nil)
+	(problem nil))
     (if buffer
 	(progn
 	  (pop-to-buffer buffer t)
 	  (message "書きかけのコミットメッセージがあります"))
       (progn
+	(setq key (xygit-draft-key repo options status merging))
+	;; 読めなくても、コミットはできるようにする
+	(handler-case
+	    (setq draft (xygit-read-draft repo key))
+	  (error (c)
+	    (setq problem (si:*condition-string c))))
 	(pop-to-buffer (create-new-buffer (format nil "*xygit-message: ~A*" (xygit-repo-name repo)))
 		       t)
 	(xygit-commit-mode)
 	(setq xygit-repo repo
 	      xygit-commit-options options
-	      xygit-commit-configuration conf)
+	      xygit-commit-configuration conf
+	      xygit-commit-key key
+	      xygit-commit-saved (and draft t))
 	(set-buffer-fileio-encoding *encoding-utf8n*)
-	(insert message-text "\n" *xygit-scissors* "\n"
-		"# C-c C-c でコミット、C-c C-k で中止\n#\n"
+	(insert (or draft message-text) "\n" *xygit-scissors* "\n"
+		"# C-c C-c でコミット、C-c C-k で中止、C-x C-s で書きかけを保存\n#\n"
 		(format nil "# ブランチ: ~A~%~{# オプション: ~A~%~}#~%"
 			(or (xygit-status-head status) "(なし)") options))
 	(dolist (e (xygit-entries status (if (member "--all" options :test #'string=)
@@ -3153,7 +3272,10 @@ C-c ^ n / p で次・前の競合へ移り、C-c ^ o / t / b で、こちら・�
 	  (when (scan-buffer *xygit-scissors*)
 	    (set-text-attribute (point) (point-max) 'xygit :foreground 15)))
 	(set-buffer-modified-p nil)
-	(message "C-c C-c でコミット、C-c C-k で中止")))))
+	(message "~A" (cond (draft "保存した書きかけを戻しました")
+			    (problem (format nil "保存した書きかけを読めませんでした: ~A"
+					     (xygit-first-line problem)))
+			    (t "C-c C-c でコミット、C-c C-k で中止")))))))
 
 (defun xygit-commit-message-text ()
   (save-excursion
@@ -3172,6 +3294,8 @@ C-c ^ n / p で次・前の競合へ移り、C-c ^ o / t / b で、こちら・�
   (let ((repo xygit-repo)
 	(buffer (selected-buffer))
 	(conf xygit-commit-configuration)
+	(key xygit-commit-key)
+	(saved xygit-commit-saved)
 	(text (or (xygit-commit-message-text)
 		  (plain-error "コミットメッセージが空です"))))
     (xygit-start repo
@@ -3181,11 +3305,22 @@ C-c ^ n / p で次・前の競合へ移り、C-c ^ o / t / b で、こちら・�
 		     (if ok
 			 (progn
 			   (unless (deleted-buffer-p buffer)
+			     ;; git が動いている間に保存したかもしれない
+			     (setq saved (save-excursion
+					   (set-buffer buffer)
+					   xygit-commit-saved))
 			     (when (eq buffer (selected-buffer))
 			       (ignore-errors (set-window-configuration conf)))
 			     (delete-buffer buffer))
+			   (when saved
+			     (handler-case
+				 (progn
+				   (xygit-delete-draft repo key)
+				   (setq saved nil))
+			       (error () nil)))
 			   (xygit-after-change repo)
-			   (message "コミットしました: ~A" (xygit-first-line output)))
+			   (message "コミットしました: ~A~:[~; (保存した書きかけは消せませんでした)~]"
+				    (xygit-first-line output) saved))
 		       (progn
 			 (xygit-after-change repo)
 			 (message "コミットできませんでした: ~A ($ で確認)"
@@ -3194,16 +3329,19 @@ C-c ^ n / p で次・前の競合へ移り、C-c ^ o / t / b で、こちら・�
 		 text)))
 
 (defun xygit-commit-cancel ()
-  "コミットをやめる。"
+  "コミットをやめる。保存した書きかけは残る。"
   (interactive)
   (when (or (not (buffer-modified-p (selected-buffer)))
-	    (yes-or-no-p "書いたメッセージを捨てて、コミットをやめますか?"))
+	    (yes-or-no-p (if xygit-commit-saved
+			     "最後に保存したあとの変更を捨てて、コミットをやめますか?"
+			   "書いたメッセージを捨てて、コミットをやめますか?")))
     (let ((conf xygit-commit-configuration)
+	  (saved xygit-commit-saved)
 	  (buffer (selected-buffer)))
       (set-buffer-modified-p nil)
       (ignore-errors (set-window-configuration conf))
       (delete-buffer buffer)
-      (message "コミットをやめました"))))
+      (message "コミットをやめました~:[~; (保存した書きかけは、次に戻ります)~]" saved))))
 
 ;;; 過去のコミットに混ぜる
 ;;;

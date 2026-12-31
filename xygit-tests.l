@@ -609,6 +609,139 @@ b" "新しい元のメッセージ"))
   => ("2
 1" "?? new"))
 
+;;; 書きかけのメッセージ
+
+(defun xygit-tests--draft-p (kind)
+  (and (file-exist-p (xygit-tests--path (concat ".git/xygit-draft-" kind))) t))
+
+(defun xygit-tests--edit (text)
+  "状態の画面からコミットの画面を開き、先頭に TEXT を書く。書く前のメッセージを返す。"
+  (xygit-tests--open)
+  (ed::xygit-commit-start ed::xygit-repo)
+  (prog1 (ed::xygit-commit-message-text)
+    (goto-char (point-min))
+    (insert text)))
+
+(deftest xygit-commit-draft ()
+  "保存した書きかけは、中止しても次に戻り、コミットすると消える"
+  (with-xygit-tests-repo ()
+    (xygit-tests--commit "1" '("a" "a\n"))
+    (xygit-tests--write "a" "b\n")
+    (xygit-tests--git "add" "a")
+    (xygit-tests--edit "日本語の件名\n\n# 本文")
+    (call-interactively (lookup-keymap ed::*xygit-commit-mode-map* '(#\C-x #\C-s)))
+    (let ((modified (buffer-modified-p (selected-buffer)))
+	  (log (xygit-tests--git "log" "--format=%s")))
+      (ed::xygit-commit-cancel)
+      (let ((kept (xygit-tests--draft-p "commit"))
+	    (restored (xygit-tests--edit "")))
+	(ed::xygit-commit-finish)
+	(xygit-tests--wait)
+	(list modified log kept restored (xygit-tests--draft-p "commit")
+	      (xygit-tests--git "log" "--format=%s")))))
+  => (nil "1" t "日本語の件名
+
+# 本文
+" nil "日本語の件名
+1"))
+
+(deftest xygit-commit-draft-empty ()
+  "空にして保存すると、保存してあるものを消す"
+  (with-xygit-tests-repo ()
+    (xygit-tests--commit "1" '("a" "a\n"))
+    (xygit-tests--write "a" "b\n")
+    (xygit-tests--git "add" "a")
+    (xygit-tests--edit "x")
+    (ed::xygit-commit-save)
+    (let ((before (xygit-tests--draft-p "commit")))
+      (delete-region (point-min) (point))
+      (ed::xygit-commit-save)
+      (list before (xygit-tests--draft-p "commit"))))
+  => (t nil))
+
+(deftest xygit-commit-draft-amend ()
+  "直前のコミットを直す書きかけは、ふつうのコミットや、別のコミットを直すときには戻さない"
+  (with-xygit-tests-repo ()
+    (xygit-tests--commit "1" '("a" "a\n"))
+    (xygit-tests--write "a" "b\n")
+    (xygit-tests--git "add" "a")
+    (xygit-tests--open)
+    (let ((repo ed::xygit-repo)
+	  (result nil))
+      (flet ((amend ()
+	       (ed::xygit-commit-amend repo '("--amend" "--only"))
+	       (push (ed::xygit-commit-message-text) result)))
+	(amend)
+	(goto-char (point-min))
+	(insert "new ")
+	(ed::xygit-commit-save)
+	(ed::xygit-commit-cancel)
+	(push (xygit-tests--edit "") result)
+	(ed::xygit-commit-cancel)
+	(amend)
+	(ed::xygit-commit-cancel)
+	(xygit-tests--git "commit" "-q" "-m" "2")
+	(amend))
+      (nreverse result)))
+  => ("1
+" nil "new 1
+" "2
+"))
+
+(deftest xygit-commit-query-kill ()
+  "変更があるまま閉じるとき、保存する、捨てる、やめるを選べる。変更がなければ聞かない"
+  (with-xygit-tests-repo ()
+    (xygit-tests--commit "1" '("a" "a\n"))
+    (xygit-tests--write "a" "b\n")
+    (xygit-tests--git "add" "a")
+    (let ((asked 0) (answer nil) (result nil))
+      (with-fake-functions
+	  ((yes-no-or-cancel-p (&rest args)
+	     (incf asked)
+	     (if (eq answer :cancel) (quit) answer)))
+	(flet ((try (fn)
+		 (let ((buffer (selected-buffer)))
+		   (handler-case (funcall fn) (quit () nil))
+		   (push (list asked (deleted-buffer-p buffer) (xygit-tests--draft-p "commit"))
+			 result)))
+	       (kill () (kill-buffer (selected-buffer))))
+	  (xygit-tests--edit "x")
+	  (setq answer :cancel)
+	  (try #'kill)
+	  (try #'ed::xygit-commit-query-kill-xyzzy)
+	  (setq answer nil)
+	  (try #'kill)
+	  (xygit-tests--edit "y")
+	  (setq answer t)
+	  (try #'ed::xygit-commit-query-kill-xyzzy)
+	  (try #'kill)))
+      (nreverse result)))
+  => ((1 nil nil) (2 nil nil) (3 t nil) (4 nil t) (4 t t)))
+
+(deftest xygit-draft-script ()
+  "離れたリポジトリで動かすスクリプトを、手元の sh で確かめる"
+  (with-xygit-tests-repo ()
+    (let ((repo (ed::make-xygit-repo :kind :wsl :root *xygit-tests-dir*))
+	  (local (ed::make-xygit-repo :kind :local :root *xygit-tests-dir*)))
+      (with-fake-functions
+	  ((ed::xygit-repo-file-name (repo path) path)
+	   (ed::xygit-prefetch-output (repo script)
+	     (multiple-value-bind (code out)
+		 (ed::xygit-run local (list "-c" "alias.xs=!sh" "xs") (ed::xygit-encode script))
+	       (and (eql code 0) out))))
+	(let ((none (ed::xygit-read-draft repo "commit")))
+	  (ed::xygit-write-draft repo "commit" "件名\n\n$x 'y' XYGIT-OK\n")
+	  (let ((text (ed::xygit-read-draft repo "commit"))
+		(same (ed::xygit-read-draft local "commit")))
+	    (ed::xygit-delete-draft repo "commit")
+	    (list none text (equal text same) (xygit-tests--draft-p "commit")
+		  (handler-case (ed::xygit-draft-script repo "commit" "false && echo XYGIT-OK")
+		    (error () :error))))))))
+  => (nil "件名
+
+$x 'y' XYGIT-OK
+" t nil :error))
+
 ;;; 質問と中止
 
 (defun xygit-tests--job (alias &optional cancel-after)
