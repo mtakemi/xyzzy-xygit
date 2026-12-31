@@ -17,7 +17,7 @@ run-tests.bat
 
 `v1.1.0` のように、版と同じ番号のタグを push すると、GitHub Actions（`.github/workflows/release.yml`）が、配布する zip と `packages.l` を作り、Release の下書きに付けます。Release に付く `packages.l` は、このリポジトリのものに zip の URL と SHA-256 を加えたものです。
 
-1. `packages.l` の `version`、`time`、`changes` を書き換えて push します。`time` は `(get-universal-time)` の値で、これが増えると「更新あり」と判定されます。
+1. `CHANGELOG.md` に変更を書き、`packages.l` の `version`、`time`、`changes`（主なものだけ）を書き換えて push します。`time` は `(get-universal-time)` の値で、これが増えると「更新あり」と判定されます。
 2. タグを付けて push します。
 
    ```
