@@ -886,6 +886,29 @@ m
 $x 'y' XYGIT-OK
 " t nil :error))
 
+;;; 空白
+
+(deftest xygit-ignore-space ()
+  "コミットと差分の画面で、空白の違いを無視する。状態の画面では使えない"
+  (with-xygit-tests-repo (:keys '(#\- #\w #\d #\d))
+    (xygit-tests--commit "1" '("a" "a b\n") '("b" "b\n"))
+    (xygit-tests--commit "2" '("a" "a  b\n") '("b" "c\n"))
+    (xygit-tests--write "a" "a b\n")
+    (xygit-tests--open)
+    (let ((status (selected-buffer)))
+      (flet ((shown ()
+	       (let ((view (xygit-tests--view)))
+		 (list (and (string-match "^a  \\+" view) t) (and (string-match "^b  \\+" view) t)
+		       (and (string-match "空白の違いは無視" view) t)))))
+	(list (handler-case (ed::xygit-toggle-ignore-space) (error () :error))
+	      (progn (ed::xygit-show-commit ed::xygit-repo "HEAD") (shown))
+	      (progn (ed::xygit-toggle-ignore-space) (shown))
+	      (progn (ed::xygit-refresh) (shown))
+	      (progn (ed::xygit-toggle-ignore-space) (shown))
+	      (progn (set-buffer status) (ed::xygit-diff-menu) (shown))
+	      (progn (set-buffer status) (ed::xygit-diff-menu) (shown))))))
+  => (:error (t t nil) (nil t t) (nil t t) (t t nil) (nil nil t) (t nil nil)))
+
 ;;; 質問と中止
 
 (defun xygit-tests--job (alias &optional cancel-after)

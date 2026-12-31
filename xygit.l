@@ -1352,6 +1352,7 @@ non-nil。選んだ範囲に変更がなければ nil を返す。"
 (defvar-local xygit-toggled nil)	; 既定と違う開閉にしたもののキー
 (defvar-local xygit-diffs nil)	; ((領域 . 差分のリスト) ...)
 (defvar-local xygit-loader nil)	; xygit-data を読み直す関数
+(defvar-local xygit-ignore-space nil)	; 差分の画面で、空白の違いを無視していれば t
 (defvar-local xygit-origin-buffer nil)	; q で戻るバッファ。nil なら状態の画面
 (defvar-local xygit-log-extend nil)	; ログに表示する数を増やす関数
 
@@ -1573,6 +1574,8 @@ non-nil。選んだ範囲に変更がなければ nil を返す。"
 
 (defun xygit-render-commit (data)
   (xygit-insert (getf data :title) :section)
+  (when xygit-ignore-space
+    (insert " (空白の違いは無視)"))
   (insert "\n" (getf data :text) "\n")
   (xygit-render-files (getf data :diffs)))
 
@@ -1723,6 +1726,15 @@ non-nil。選んだ範囲に変更がなければ nil を返す。"
 			  (xygit-lines (xygit-decode out)))))
       (list :title title :lines lines :more (>= commits count)))))
 
+(defvar *xygit-ignore-space* nil
+  "差分の画面のデータを読み込む間、空白の違いを無視するなら t。")
+
+(defun xygit-view-diff-options ()
+  "コミットや差分の画面で使う、git diff のオプション。"
+  (if *xygit-ignore-space*
+      (append *xygit-diff-options* '("--ignore-all-space"))
+    *xygit-diff-options*))
+
 (defun xygit-load-commit (repo commit)
   (let* ((text (or (xygit-output repo (list "show" "-s" "--decorate=short"
 					    (concat "--format=commit %H%n"
@@ -1739,9 +1751,9 @@ non-nil。選んだ範囲に変更がなければ nil を返す。"
 	 (merge (cdr parents)))
     (multiple-value-bind (code out err)
 	(xygit-run repo (if merge
-			    (append '("diff") *xygit-diff-options*
+			    (append '("diff") (xygit-view-diff-options)
 				    (list (concat commit "^1") commit "--"))
-			  (append '("show" "--format=") *xygit-diff-options* (list commit "--"))))
+			  (append '("show" "--format=") (xygit-view-diff-options) (list commit "--"))))
       (unless (eql code 0)
 	(error "~A" (xygit-error-text err)))
       (list :title (format nil "コミット ~A" commit)
@@ -1754,7 +1766,7 @@ non-nil。選んだ範囲に変更がなければ nil を返す。"
 (defun xygit-load-diff (repo title args &optional refs)
   "ARGS の差分を読み込む。REFS は、2 つのコミットの差分なら、その (前 後)。"
   (multiple-value-bind (code out err)
-      (xygit-run repo (append '("diff") *xygit-diff-options* args '("--")))
+      (xygit-run repo (append '("diff") (xygit-view-diff-options) args '("--")))
     (unless (eql code 0)
       (error "~A" (xygit-error-text err)))
     (let ((diffs (xygit-parse-diff out)))
@@ -1772,9 +1784,22 @@ non-nil。選んだ範囲に変更がなければ nil を返す。"
   (interactive)
   (unless xygit-loader
     (plain-error "xygit の画面ではありません"))
-  (setq xygit-data (funcall xygit-loader))
+  (let ((*xygit-ignore-space* xygit-ignore-space))
+    (setq xygit-data (funcall xygit-loader)))
   (setq xygit-diffs nil)
   (xygit-render))
+
+(defun xygit-toggle-ignore-space ()
+  "コミットや差分の画面で、空白の違いを無視するかを切り替える。"
+  (interactive)
+  ;; 状態の画面の差分は、ステージなどで適用するので、元のままでないといけない
+  (unless (member xygit-view '(:commit :diff))
+    (plain-error "コミットか差分の画面で実行してください"))
+  (let ((*xygit-ignore-space* (not xygit-ignore-space)))
+    (setq xygit-data (funcall xygit-loader))
+    (setq xygit-ignore-space *xygit-ignore-space*))
+  (xygit-render)
+  (message (if xygit-ignore-space "空白の違いを無視します" "空白の違いも表示します")))
 
 ;;; バッファ
 
@@ -1797,6 +1822,7 @@ non-nil。選んだ範囲に変更がなければ nil を返す。"
 	       (#\t xygit-tag-menu) (#\X xygit-reset-menu)
 	       (#\A xygit-cherry-pick-menu) (#\V xygit-revert-menu)
 	       (#\w xygit-copy-hash) (#\B xygit-blame)
+	       (#\D xygit-toggle-ignore-space)
 	       (#\I xygit-init) (#\C xygit-clone)))
     (define-key *xygit-mode-map* (first x) (second x))))
 
@@ -1841,6 +1867,7 @@ non-nil。選んだ範囲に変更がなければ nil を返す。"
 	    xygit-loader loader
 	    xygit-data data
 	    xygit-diffs nil
+	    xygit-ignore-space *xygit-ignore-space*
 	    xygit-origin-buffer nil
 	    xygit-toggled (or toggled (make-hash-table :test #'equal))))
     (unless keep
@@ -3108,6 +3135,7 @@ C-c ^ n / p で次・前の競合へ移り、C-c ^ o / t / b で、こちら・�
   k    変更を捨てる            w    コミットのハッシュをコピー
   e    競合を解決する          o    今のファイルを開く
   B    行ごとの最後の変更 (blame)。その画面では、変更の前にさかのぼる
+  D    空白の違いを無視するかを切り替える (コミットと差分の画面)
   (コミットの画面の RET は、ファイルのその時点の版を開く)
   (差分の中で行を選んで s / u / k を押すと、その行だけ)
 
@@ -3648,8 +3676,9 @@ C-c ^ n / p で次・前の競合へ移り、C-c ^ o / t / b で、こちら・�
   (interactive)
   (let ((repo xygit-repo))
     (flet ((show (title args &optional refs)
-	     (xygit-show repo :diff "xygit-diff"
-			 #'(lambda () (xygit-load-diff repo title args refs)))))
+	     (let ((*xygit-ignore-space* (xygit-option-p "--ignore-all-space")))
+	       (xygit-show repo :diff "xygit-diff"
+			   #'(lambda () (xygit-load-diff repo title args refs))))))
       (xygit-menu "差分"
 		  (list (list #\d "作業ツリーと HEAD" #'(lambda () (show "差分: 作業ツリーと HEAD" '("HEAD"))))
 			(list #\u "ステージしていない変更" #'(lambda () (show "差分: ステージしていない変更" nil)))
@@ -3659,7 +3688,8 @@ C-c ^ n / p で次・前の競合へ移り、C-c ^ o / t / b で、こちら・�
 				  (let* ((refs '("refs/heads" "refs/remotes" "refs/tags"))
 					 (from (xygit-read-ref "From: " repo refs))
 					 (to (xygit-read-ref "To: " repo refs "HEAD")))
-				    (show (format nil "差分: ~A から ~A" from to) (list from to) (list from to))))))))))
+				    (show (format nil "差分: ~A から ~A" from to) (list from to) (list from to))))))
+		  '((#\- #\w "空白の違いを無視する" "--ignore-all-space"))))))
 
 ;;; ブランチ
 
