@@ -1822,7 +1822,7 @@ non-nil。選んだ範囲に変更がなければ nil を返す。"
 	       (#\t xygit-tag-menu) (#\X xygit-reset-menu)
 	       (#\A xygit-cherry-pick-menu) (#\V xygit-revert-menu)
 	       (#\w xygit-copy-hash) (#\B xygit-blame)
-	       (#\D xygit-toggle-ignore-space)
+	       (#\D xygit-toggle-ignore-space) (#\i xygit-ignore-menu)
 	       (#\I xygit-init) (#\C xygit-clone)))
     (define-key *xygit-mode-map* (first x) (second x))))
 
@@ -3148,6 +3148,7 @@ C-c ^ n / p で次・前の競合へ移り、C-c ^ o / t / b で、こちら・�
   P  プッシュ      F  プル          f  フェッチ      z  スタッシュ
   m  マージ        r  リベース      t  タグ          X  リセット
   A  チェリーピック  V  リバート
+  i  無視するファイルに加える (.gitignore)
   I  リポジトリを作る (init)     C  クローン
 
   $    実行した git のコマンドと出力
@@ -3244,16 +3245,18 @@ C-c ^ n / p で次・前の競合へ移り、C-c ^ o / t / b で、こちら・�
       (error "Shift_JIS にない文字を含む場所には保存できません~%~A" file))
     file))
 
-(defun xygit-draft-script (repo key script)
-  "離れた REPO で、書きかけのファイルを $f として SCRIPT を実行し、出力 (バイト列) を返す。"
-  (let ((output (xygit-prefetch-output
-		 repo
-		 (format nil "f=$(git rev-parse --git-path ~A) || exit 1~%~A~%"
-			 (xygit-draft-name key) script))))
+(defun xygit-file-script (repo file script)
+  "離れた REPO で、$f を FILE (シェルの式) にして SCRIPT を実行し、出力 (バイト列) を返す。
+SCRIPT は、最後に XYGIT-OK を出力する。"
+  (let ((output (xygit-prefetch-output repo (format nil "f=~A || exit 1~%~A~%" file script))))
     ;; 終了コードは受け取れないので、最後まで動いたかを印で調べる
     (unless (and output (string-match "XYGIT-OK\n\\'" output))
-      (error "~A~%書きかけのメッセージのファイルを扱えませんでした" (xygit-repo-file-name repo "")))
+      (error "~A~%ファイルを読み書きできませんでした" (xygit-repo-file-name repo "")))
     (subseq output 0 (match-beginning 0))))
+
+(defun xygit-draft-script (repo key script)
+  "離れた REPO で、書きかけのファイルを $f として SCRIPT を実行し、出力 (バイト列) を返す。"
+  (xygit-file-script repo (format nil "$(git rev-parse --git-path ~A)" (xygit-draft-name key)) script))
 
 (defun xygit-write-draft (repo key text)
   (let ((bytes (xygit-encode (concat key "\n" text))))
@@ -4161,6 +4164,76 @@ CURRENT は除く。"
       (xygit-after-change repo)
       (message "~A を ~A の内容に戻しました~@[ (前の変更は git stash apply ~A)~]"
 	       file ref (and backup (subseq backup 0 10))))))
+
+;;; 無視するファイル
+
+(defun xygit-ignore-rule (path)
+  "PATH だけに一致する、.gitignore の行を返す。"
+  (concat "/" (substitute-string (substitute-string path "[][*?\\\\]" "\\\\\\0") " $" "\\\\ ")))
+
+(defun xygit-ignore-file (repo private)
+  "手元の REPO で、.gitignore か、PRIVATE なら info/exclude のファイル名を返す。"
+  (let* ((name (if private
+		   (or (xygit-output-line repo '("rev-parse" "--git-path" "info/exclude"))
+		       (error "リポジトリを開けません"))
+		 ".gitignore"))
+	 (file (if (string-match "^\\([A-Za-z]:\\)?/" name)
+		   name
+		 (concat (string-right-trim "/" (xygit-repo-root repo)) "/" name))))
+    (unless (si:shift-jis-string-p file)
+      (error "Shift_JIS にない文字を含む場所には保存できません~%~A" file))
+    file))
+
+(defun xygit-ignore-script (repo private script)
+  (xygit-file-script repo (if private "$(git rev-parse --git-path info/exclude)" ".gitignore") script))
+
+(defun xygit-add-ignore-rule (repo rule private)
+  "RULE の行を加える。すでにあれば、何もせずに nil を返す。"
+  (let* ((local (eq (xygit-repo-kind repo) :local))
+	 (file (and local (xygit-ignore-file repo private)))
+	 (old (cond ((not local)
+		     (xygit-ignore-script repo private
+					  "if [ -f \"$f\" ]; then cat \"$f\" || exit 1; fi; echo XYGIT-OK"))
+		    ((file-exist-p file) (xygit-read-bytes file))
+		    (t "")))
+	 (line (xygit-encode rule))
+	 (eol (if (string-match "\r\n" old) "\r\n" "\n"))
+	 (new (concat (if (string-match "[^\n]\\'" old) eol "") line eol)))
+    (unless (member line (split-string (substitute-string old "\r" "") #\LFD) :test #'string=)
+      (if local
+	  (progn
+	    (when private
+	      (create-directory (directory-namestring file) :if-exists :skip))
+	    (xygit-write-bytes file (concat old new)))
+	(xygit-ignore-script repo private
+			     (format nil "mkdir -p \"$(dirname \"$f\")\" && base64 -d >> \"$f\" <<'XYGIT_EOF' && echo XYGIT-OK~%~A~%XYGIT_EOF"
+				     (string-right-trim "\n" (si:base64-encode new)))))
+      t)))
+
+(defun xygit-ignore (repo path private)
+  (let ((rule (read-string "Ignore: " :default (if path (xygit-ignore-rule path) "")))
+	(name (if private ".git/info/exclude" ".gitignore")))
+    (when (or (string= rule "") (find #\LFD rule))
+      (plain-error "無視するファイルの名前が正しくありません"))
+    (when (and (not private)
+	       (find-if #'buffer-modified-p (xygit-path-buffers repo '(".gitignore"))))
+      (plain-error ".gitignore に保存していない変更があります。先に保存してください"))
+    (let ((added (xygit-add-ignore-rule repo rule private)))
+      (xygit-after-change repo)
+      (message (if added "~A に加えました: ~A" "~A に、すでにあります: ~A") name rule))))
+
+(defun xygit-ignore-menu ()
+  "無視するファイルを加える。初期値は、カーソルのところの、追跡していないファイル。"
+  (interactive)
+  (let* ((repo xygit-repo)
+	 (item (xygit-current-item))
+	 (path (and item (eq (xygit-item-area item) :untracked)
+		    (xygit-path-at-point))))
+    (xygit-menu "無視するファイル"
+		(list (list #\t "リポジトリの .gitignore に加える (ほかの人にも共有する)"
+			    #'(lambda () (xygit-ignore repo path nil)))
+		      (list #\p "自分だけの .git/info/exclude に加える"
+			    #'(lambda () (xygit-ignore repo path t)))))))
 
 ;;; スタッシュとタグ
 

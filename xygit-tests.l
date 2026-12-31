@@ -886,7 +886,49 @@ m
 $x 'y' XYGIT-OK
 " t nil :error))
 
-;;; 追跡先、送り先、ファイルを戻す、空白
+;;; 無視するファイル、追跡先、送り先、ファイルを戻す、空白
+
+(deftest xygit-ignore ()
+  "カーソルのところのファイルを加える。記号はそのままの文字にし、改行はファイルに合わせる"
+  (with-xygit-tests-repo (:keys '(#\t #\t #\p))
+    (xygit-tests--commit "1" (list ".gitignore" (format nil "*.o~C~C*.x" #\RET #\LFD)))
+    (xygit-tests--write "[a] b.txt" "x\n")
+    (xygit-tests--write "a b.txt" "x\n")
+    (xygit-tests--write "日本.log" "x\n")
+    (xygit-tests--open)
+    (with-xygit-tests-prompts (asked :default "*.x" "*.log")
+      (xygit-tests--goto "[a] b.txt")
+      (ed::xygit-ignore-menu)
+      (goto-char (point-min))
+      (ed::xygit-ignore-menu)
+      (ed::xygit-ignore-menu)
+      (list (mapcar #'second (reverse asked))
+	    (string= (xygit-tests--read ".gitignore")
+		     (format nil "*.o~C~C*.x~C~C/\\[a\\] b.txt~C~C"
+			     #\RET #\LFD #\RET #\LFD #\RET #\LFD))
+	    (xygit-tests--git "status" "--short")
+	    (and (string-match "^\\*\\.log\n" (xygit-tests--read ".git/info/exclude")) t))))
+  => (("/\\[a\\] b.txt" "" "") t " M .gitignore
+?? \"a b.txt\"" t))
+
+(deftest xygit-ignore-script ()
+  "離れたリポジトリで動かすスクリプトを、手元の sh で確かめる"
+  (with-xygit-tests-repo ()
+    (let ((repo (ed::make-xygit-repo :kind :wsl :root *xygit-tests-dir*))
+	  (local (ed::make-xygit-repo :kind :local :root *xygit-tests-dir*)))
+      (with-fake-functions
+	  ((ed::xygit-repo-file-name (repo path) path)
+	   (ed::xygit-prefetch-output (repo script)
+	     (multiple-value-bind (code out)
+		 (ed::xygit-run local (list "-c" "alias.xs=!sh" "xs") (ed::xygit-encode script))
+	       (and (eql code 0) out))))
+	(list (ed::xygit-add-ignore-rule repo "/a $x" nil)
+	      (ed::xygit-add-ignore-rule repo "/a $x" nil)
+	      (ed::xygit-add-ignore-rule repo "*.log" t)
+	      (xygit-tests--read ".gitignore")
+	      (and (string-match "^\\*\\.log\n" (xygit-tests--read ".git/info/exclude")) t)))))
+  => (t nil t "/a $x
+" t))
 
 (defmacro with-xygit-tests-remote (&body body)
   "main を送ってある origin (変数 remote) のある状態で、状態の画面を開いて BODY を実行する。"
