@@ -3951,7 +3951,7 @@ CURRENT は除く。"
 	     branch ref)))
 
 (defun xygit-upstream (repo)
-  "いまのブランチの送り先を (リモート ブランチ) で返す。なければ nil。"
+  "いまのブランチの追跡先を (リモート ブランチ) で返す。なければ nil。"
   (let* ((branch (xygit-current-branch repo))
 	 (remote (xygit-output-line repo (list "config" "--get" (format nil "branch.~A.remote" branch))))
 	 (merge (xygit-output-line repo (list "config" "--get" (format nil "branch.~A.merge" branch)))))
@@ -3966,21 +3966,41 @@ CURRENT は除く。"
 
 (defun xygit-push-branch (repo branch remote target &optional force options)
   "確認してから、BRANCH を REMOTE の TARGET に送る。"
-  (unless (yes-or-no-p "~A を ~A/~A に送りますか?~@[~*~%(~A では、まだ見たことのないブランチです。なければ作ります)~]~@[~*~%~%強制なので、送り先にだけあるコミットは消えます。~]~A"
+  (unless (yes-or-no-p "~A を ~A/~A に送りますか?~@[~%(~A では、まだ見たことのないブランチです。なければ作ります)~]~@[~%~%注意: 名前の違うブランチに送ります。~A の内容が変わります。~]~@[~*~%~%強制なので、送り先にだけあるコミットは消えます。~]~A"
 		       branch remote target
-		       (not (member (concat remote "/" target) (xygit-refs repo "refs/remotes")
-				    :test #'string=))
-		       remote force (xygit-options-text *xygit-options*))
+		       (and (not (member (concat remote "/" target) (xygit-refs repo "refs/remotes")
+					 :test #'string=))
+			    remote)
+		       (and (string/= branch target) (concat remote "/" target))
+		       force (xygit-options-text *xygit-options*))
     (quit))
   (xygit-start-push
    repo (append (and force '("--force-with-lease")) options
 		(list remote (format nil "refs/heads/~A:refs/heads/~A" branch target)))))
 
+(defun xygit-push-remote (repo branch)
+  "git の設定で決めた、BRANCH を送るリモートを返す。なければ nil。"
+  (some #'(lambda (name)
+	    (let ((remote (xygit-output-line repo (list "config" "--get" name))))
+	      ;; . は手元のリポジトリ
+	      (and remote
+		   (not (member remote '("" ".") :test #'string=))
+		   (if (string-match "^-" remote)
+		       (plain-error "~A の値が正しくありません: ~A" name remote)
+		     remote))))
+	(list (format nil "branch.~A.pushRemote" branch) "remote.pushDefault")))
+
 (defun xygit-push (repo &optional force)
+  "いまのブランチを送る。送るリモートを git に設定してあれば、その同じ名前のブランチに、
+なければ追跡先に送る。"
   (let* ((branch (xygit-current-branch repo))
 	 (upstream (xygit-upstream repo))
-	 ;; 手元のブランチを追跡しているとき (.) は、そこに送ると、そのブランチを書き換えてしまう
-	 (to (and upstream (string/= (first upstream) ".") upstream)))
+	 (remote (xygit-push-remote repo branch))
+	 (to (cond (remote (list remote branch))
+		   ;; 手元のブランチを追跡しているとき (.) は、そこに送ると、そのブランチを
+		   ;; 書き換えてしまう
+		   ((and upstream (string/= (first upstream) "."))
+		    upstream))))
     (xygit-push-branch repo branch
 		       (if to (first to) (xygit-read-remote "Push to: " repo))
 		       (if to (second to) branch)

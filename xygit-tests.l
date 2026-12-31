@@ -972,6 +972,77 @@ $x 'y' XYGIT-OK
 	    (xygit-tests--git "log" "-1" "--format=%s" "main"))))
   => (("2" "1" "2") "topic main" "1"))
 
+(defmacro with-xygit-tests-push-plan ((try) &body body)
+  "main にコミットが 1 つあり、origin/main を追跡する topic にいる状態で BODY を実行する。
+(TRY 強制) は P p を実行し、送らずに、git push の引数と、確認の文に名前の警告があるかを返す。"
+  `(with-xygit-tests-repo ()
+     (xygit-tests--commit "1" '("a" "a\n"))
+     (xygit-tests--git "remote" "add" "origin" "../origin")
+     (xygit-tests--git "remote" "add" "fork" "../fork")
+     (xygit-tests--git "update-ref" "refs/remotes/origin/main" "HEAD")
+     (xygit-tests--git "checkout" "-q" "-b" "topic" "--track" "origin/main")
+     (xygit-tests--open)
+     (let ((sent nil) (text nil))
+       (flet ((,try (&optional force)
+		(setq sent nil text nil)
+		(with-fake-functions
+		    ((yes-or-no-p (fmt &rest args) (setq text (apply #'format nil fmt args)) t)
+		     (ed::xygit-start-push (repo args) (setq sent args)))
+		  (ed::xygit-push ed::xygit-repo force))
+		(list sent (and (string-match "名前の違うブランチに送ります。\\([^ ]+\\) の" text)
+				(match-string 1)))))
+	 ,@body))))
+
+(deftest xygit-push-different-name ()
+  "追跡先の名前が違えば警告する。同じ名前なら警告しない"
+  (with-xygit-tests-push-plan (try)
+    (list (try) (try t)
+	  (progn
+	    (xygit-tests--git "checkout" "-q" "main")
+	    (xygit-tests--git "branch" "-q" "--set-upstream-to=origin/main")
+	    (try))))
+  => ((("origin" "refs/heads/topic:refs/heads/main") "origin/main")
+      (("--force-with-lease" "origin" "refs/heads/topic:refs/heads/main") "origin/main")
+      (("origin" "refs/heads/main:refs/heads/main") nil)))
+
+(deftest xygit-push-question ()
+  "確認の文。強制の警告は、強制のときだけ出す"
+  (with-xygit-tests-repo ()
+    (xygit-tests--commit "1" '("a" "a\n"))
+    (xygit-tests--git "update-ref" "refs/remotes/origin/main" "HEAD")
+    (xygit-tests--open)
+    (let ((texts nil))
+      (with-fake-functions
+	  ((yes-or-no-p (fmt &rest args) (push (apply #'format nil fmt args) texts) t)
+	   (ed::xygit-start-push (repo args) nil))
+	(ed::xygit-push-branch ed::xygit-repo "main" "origin" "main")
+	(ed::xygit-push-branch ed::xygit-repo "main" "origin" "main" t)
+	(ed::xygit-push-branch ed::xygit-repo "main" "origin" "new"))
+      (nreverse texts)))
+  => ("main を origin/main に送りますか?"
+      "main を origin/main に送りますか?
+
+強制なので、送り先にだけあるコミットは消えます。"
+      "main を origin/new に送りますか?
+(origin では、まだ見たことのないブランチです。なければ作ります)
+
+注意: 名前の違うブランチに送ります。origin/new の内容が変わります。"))
+
+(deftest xygit-push-remote-configuration ()
+  "remote.pushDefault、それより先に pushRemote に従い、同じ名前のブランチに送る。. は無視する"
+  (with-xygit-tests-push-plan (try)
+    (list (progn (xygit-tests--git "config" "remote.pushDefault" "origin") (try))
+	  (progn (xygit-tests--git "config" "branch.topic.pushRemote" "fork") (try))
+	  (progn (xygit-tests--git "config" "branch.topic.pushRemote" ".") (try))
+	  (progn (xygit-tests--git "branch" "--unset-upstream") (try))
+	  (progn (xygit-tests--git "config" "remote.pushDefault" "--all")
+		 (handler-case (try) (error () :error)))))
+  => ((("origin" "refs/heads/topic:refs/heads/topic") nil)
+      (("fork" "refs/heads/topic:refs/heads/topic") nil)
+      (("origin" "refs/heads/topic:refs/heads/topic") nil)
+      (("--set-upstream" "origin" "refs/heads/topic:refs/heads/topic") nil)
+      :error))
+
 (defun xygit-tests--branches ()
   (xygit-tests--git "for-each-ref" "--format=%(HEAD)%(refname:short) %(subject) %(upstream:short)" "refs/heads"))
 
