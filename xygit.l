@@ -3514,11 +3514,10 @@ C-c ^ n / p で次・前の競合へ移り、C-c ^ o / t / b で、こちら・�
 		  (list
 		   (list #\b "切り替える"
 			 #'(lambda ()
-			     (let ((ref (xygit-read-ref "Checkout: " repo '("refs/heads" "refs/remotes"))))
-			       (xygit-checkout repo ref))))
+			     (xygit-checkout repo (xygit-read-checkout repo commit))))
 		   (list #\l "手元のブランチに切り替える (リモートのものは作る)"
 			 #'(lambda ()
-			     (xygit-checkout repo (xygit-read-local-branch repo))))
+			     (xygit-checkout repo (xygit-read-local-branch repo commit))))
 		   (list #\c "作って切り替える"
 			 #'(lambda ()
 			     (multiple-value-bind (name start)
@@ -3590,21 +3589,56 @@ C-c ^ n / p で次・前の競合へ移り、C-c ^ o / t / b で、こちら・�
 	       locals)
 	      start))))
 
-(defun xygit-read-local-branch (repo)
-  "切り替える先を聞く。候補は、いまのもの以外の手元のブランチと、同じ名前のものが手元に
-ないリモートのブランチ。"
-  (let* ((locals (xygit-local-branches repo))
-	 (remotes (xygit-remotes repo))
-	 (refs (append (remove (xygit-head-branch repo) locals :test #'equal)
-		       (remove-if #'(lambda (ref)
-				      (let ((remote (xygit-ref-remote repo ref remotes)))
-					(and remote
-					     (member (subseq ref (1+ (length remote))) locals
-						     :test #'string=))))
-				  (xygit-refs repo "refs/remotes")))))
-    (unless refs
-      (plain-error "切り替えられるブランチが、ほかにありません"))
-    (xygit-check-ref (completing-read "Checkout branch: " refs :must-match t))))
+(defun xygit-other-branches (repo current)
+  "手元のブランチと、同じ名前のものが手元にないリモートのブランチのリスト。いまのブランチ
+CURRENT は除く。"
+  (let ((locals (xygit-local-branches repo))
+	(remotes (xygit-remotes repo)))
+    (append (remove current locals :test #'equal)
+	    (remove-if #'(lambda (ref)
+			   (let ((remote (xygit-ref-remote repo ref remotes)))
+			     (and remote
+				  (member (subseq ref (1+ (length remote))) locals :test #'string=))))
+		       (xygit-refs repo "refs/remotes")))))
+
+(defun xygit-branch-at-commit (repo commit branches)
+  "BRANCHES のうち、COMMIT を指しているものを返す。手元のものを先に選ぶ。なければ nil。"
+  (and commit
+       (find-if #'(lambda (ref) (member ref branches :test #'string=))
+		(xygit-refs repo (concat "--points-at=" commit) "refs/heads" "refs/remotes"))))
+
+(defun xygit-previous-branch (repo current)
+  "CURRENT の前にいた、いまもあるブランチを返す。なければ nil。"
+  ;; @{-1} は、そのブランチを消していると使えないので、履歴から探す
+  (let ((out (xygit-output repo '("log" "-g" "-n50" "--grep-reflog=^checkout:" "--format=%gs" "HEAD" "--")))
+	(locals (remove current (xygit-local-branches repo) :test #'equal)))
+    (and out
+	 (some #'(lambda (line)
+		   (and (string-match "^checkout: moving from \\([^ ]+\\) to " line)
+			(car (member (match-string 1) locals :test #'string=))))
+	       (xygit-lines out)))))
+
+(defun xygit-read-checkout (repo commit)
+  "切り替える先を聞く。初期値は、カーソルのところのコミット COMMIT に付いているブランチか、
+直前にいたブランチ。ブランチのないコミットは、確かめずに RET を押すとブランチから切り離される
+ので、初期値にしない。"
+  (let ((current (xygit-head-branch repo)))
+    (xygit-check-ref
+     (completing-read "Checkout: "
+		      (remove current (xygit-refs repo "refs/heads" "refs/remotes") :test #'equal)
+		      :default (or (xygit-branch-at-commit repo commit
+							   (xygit-other-branches repo current))
+				   (xygit-previous-branch repo current)
+				   "")))))
+
+(defun xygit-read-local-branch (repo commit)
+  "手元のブランチか、手元にないリモートのブランチから、切り替える先を聞く。初期値は、カーソルの
+ところのコミット COMMIT に付いているブランチ。"
+  (let ((branches (or (xygit-other-branches repo (xygit-head-branch repo))
+		      (plain-error "切り替えられるブランチが、ほかにありません"))))
+    (xygit-check-ref
+     (completing-read "Checkout branch: " branches :must-match t
+		      :default (or (xygit-branch-at-commit repo commit branches) "")))))
 
 (defun xygit-read-rename (repo)
   "名前を変えるブランチと新しい名前を聞き、多値で返す。"
