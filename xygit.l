@@ -507,6 +507,7 @@
   (killed nil)		; 強制的に止めた時刻
   (mark nil)		; ローカルの git を探すための目印
   (keep-connection nil)
+  (held nil)		; 本体に更新を調べさせていないバッファ ((バッファ . 元の値) ...)
   (next 0))		; 次に様子を見る時刻
 
 (defvar *xygit-running* nil)	; 動いている xygit-job のリスト
@@ -531,17 +532,52 @@
 (defun xygit-find-job (repo)
   (find repo *xygit-running* :key #'xygit-job-repo :test #'xygit-repo-equal))
 
+;;; 本体は、ウィンドウがアクティブになったときなどに、開いているファイルが書き換わっていないか
+;;; を調べて、読み直すかを聞く。git が書き換えたものは、終わったあとに xygit が読み直すので、
+;;; 動いている間は調べさせない。編集中のものは読み直さないので、そのまま調べさせる。
+
+(defun xygit-hold-buffers (repo)
+  "REPO の変更していないバッファを、本体に調べさせないようにする。xygit-release-buffers に
+渡すリストを返す。"
+  ;; リモートのバッファの実体は作業用コピーで、git は書き換えない
+  (unless (eq (xygit-repo-kind repo) :remote)
+    (mapcan #'(lambda (b)
+		(save-excursion
+		  (set-buffer b)
+		  (when (and verify-visited-file-modtime
+			     (not (buffer-modified-p b)))
+		    (prog1
+			(list (cons b verify-visited-file-modtime))
+		      (setq verify-visited-file-modtime nil)))))
+	    (xygit-repo-buffers repo))))
+
+(defun xygit-release-buffers (held)
+  (dolist (x held)
+    (unless (deleted-buffer-p (car x))
+      (save-excursion
+	(set-buffer (car x))
+	(setq verify-visited-file-modtime (cdr x))))))
+
 (defun xygit-start (repo args callback &optional message-text target)
   "git を ARGS で実行し、終わるのを待たずに戻る。終わったら CALLBACK を (成功したか 出力)
 で呼ぶ。MESSAGE-TEXT は、標準入力 (-F -) で渡すコミットメッセージ。TARGET は、クローンで
 作るリポジトリ (REPO は、それを置くディレクトリ)。"
   (when (xygit-find-job repo)
     (error "このリポジトリでは、まだ git が動いています (C-g で中止)"))
-  (let ((job (make-xygit-job :repo repo :args args :callback callback :target target)))
-    (if (eq (xygit-repo-kind repo) :local)
-	(xygit-start-local job message-text)
-      (xygit-start-remote job message-text))
-    (push job *xygit-running*)
+  (let ((job (make-xygit-job :repo repo :args args :callback callback :target target))
+	(started nil))
+    (unwind-protect
+	(progn
+	  ;; クローンでは、REPO はリポジトリではなく、それを置くディレクトリ
+	  (unless target
+	    (setf (xygit-job-held job) (xygit-hold-buffers repo)))
+	  (if (eq (xygit-repo-kind repo) :local)
+	      (xygit-start-local job message-text)
+	    (xygit-start-remote job message-text))
+	  (push job *xygit-running*)
+	  (setq started t))
+      (unless started
+	(xygit-release-buffers (xygit-job-held job))))
     (message "git ~A... (C-g で中止)" (car args))
     (xygit-schedule-poll)
     job))
@@ -584,6 +620,11 @@
     (let ((repo (xygit-job-repo job))
 	  (ok (eql code 0))
 	  (cancelled (xygit-job-cancelled job)))
+      ;; CALLBACK が続けて別の git を動かすこともあるので、先に読み直す。失敗や中止でも、
+      ;; 途中まで書き換えていることがある
+      (when (xygit-job-held job)
+	(xygit-release-buffers (xygit-job-held job))
+	(xygit-revert-buffers repo))
       (when (and cancelled (not ok))
 	(setq text (concat "中止しました\n" text)))
       ;; 間違えたパスワードを使い続けないように、成功したときだけ覚える

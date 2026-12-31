@@ -1931,6 +1931,78 @@ UTF-8
   => ("a
 " nil))
 
+(defmacro with-xygit-tests-open-files ((asked) &body body)
+  "main にいて、topic で中身の違う a と b を開いた状態で BODY を実行する。変数 a と b は、その
+バッファ。本体が読み直すかを聞いたファイルの数を ASKED で数え、「いいえ」と答える。"
+  `(let ((,asked 0) a b)
+     (xygit-tests--commit "1" '("a" "main\n") '("b" "main\n"))
+     (xygit-tests--git "checkout" "-q" "-b" "topic")
+     (xygit-tests--commit "2" '("a" "topic\n") '("b" "topic\n"))
+     (xygit-tests--git "checkout" "-q" "main")
+     (find-file (xygit-tests--path "a"))
+     (setq a (selected-buffer))
+     (find-file (xygit-tests--path "b"))
+     (setq b (selected-buffer))
+     ;; 書き換わったことが、時刻で分かるようにする
+     (sleep-for 0.1)
+     (xygit-tests--open)
+     (with-fake-functions ((message-box (&rest args) (incf ,asked) :no))
+       ,@body)))
+
+(defun xygit-tests--buffer-state (buffer)
+  (save-excursion
+    (set-buffer buffer)
+    (list (xygit-tests--view) verify-visited-file-modtime)))
+
+(deftest xygit-reverts-without-asking ()
+  "git が動いている間に本体が更新を調べても聞かれず、終わったら読み直す"
+  (with-xygit-tests-repo (:keys '(#\b) :ref '("topic"))
+    (with-xygit-tests-open-files (asked)
+      (ed::xygit-branch-menu)
+      (dotimes (i 500)
+	(unless ed::*xygit-running* (return))
+	(verify-buffers-file-modtime)
+	(sleep-for 0.02)
+	(do-events))
+      (verify-buffers-file-modtime)
+      (list asked (xygit-tests--buffer-state a) (xygit-tests--buffer-state b))))
+  => (0 ("topic
+" t) ("topic
+" t)))
+
+(deftest xygit-asks-about-modified-buffer ()
+  "編集中のバッファは、読み直さず、本体に調べさせたままにする"
+  (with-xygit-tests-repo ()
+    (with-xygit-tests-open-files (asked)
+      (save-excursion (set-buffer a) (insert "edit "))
+      (ed::xygit-start-and-refresh ed::xygit-repo '("checkout" "topic" "--"))
+      (let ((during (mapcar #'(lambda (x) (second (xygit-tests--buffer-state x))) (list a b))))
+	(xygit-tests--wait)
+	(verify-buffers-file-modtime)
+	(list during asked (xygit-tests--buffer-state a) (xygit-tests--buffer-state b)))))
+  => ((t nil) 1 ("edit main
+" t) ("topic
+" t)))
+
+(deftest xygit-releases-buffers-on-failure ()
+  "git が失敗したときと、動かせなかったときも、元に戻す"
+  (with-xygit-tests-repo ()
+    (with-xygit-tests-open-files (asked)
+      (let ((repo ed::xygit-repo)
+	    (r nil))
+	(save-excursion (set-buffer b) (setq verify-visited-file-modtime :auto))
+	(flet ((note ()
+		 (push (mapcar #'(lambda (x) (second (xygit-tests--buffer-state x))) (list a b)) r)))
+	  (ed::xygit-start-and-refresh repo '("checkout" "nothing" "--"))
+	  (note)
+	  (xygit-tests--wait)
+	  (note)
+	  (with-fake-functions ((ed::xygit-start-local (&rest args) (error "x")))
+	    (handler-case (ed::xygit-start repo '("status") #'list) (error () nil)))
+	  (note))
+	(nreverse r))))
+  => ((nil nil) (t :auto) (t :auto)))
+
 (deftest xygit-not-a-repository ()
   (let ((dir (make-temp-file-name nil nil nil t)))
     (unwind-protect
