@@ -2164,6 +2164,247 @@ m
 2
 1" "M  a"))
 
+;;; 対話的なリベース
+
+(defun xygit-tests--plan-open (string)
+  "最近のコミットの STRING のある行から、対話的なリベースの画面を開く。keys の先頭は i にしておく。"
+  (xygit-tests--open)
+  (xygit-tests--goto "最近のコミット")
+  (scan-buffer string)
+  (ed::xygit-rebase-menu))
+
+(defun xygit-tests--plan (&rest keys)
+  "リベースの画面で、KEYS ((件名 関数 [メッセージ]) ...) を順に実行する。"
+  (dolist (k keys)
+    (xygit-tests--goto (concat "  " (first k)))
+    (funcall (second k))
+    (when (third k)
+      (erase-buffer (selected-buffer))
+      (insert (third k))
+      (ed::xygit-rebase-message-finish))))
+
+(defun xygit-tests--plan-rows ()
+  "リベースの画面の、コミットの行のリスト。ハッシュは除く。"
+  (mapcar #'(lambda (l) (substitute-string l " +[0-9a-f]+  " " "))
+	  (remove-if-not #'(lambda (l) (string-match "^[^ ]+ +[0-9a-f]+  " l))
+			 (split-string (xygit-tests--view) #\LFD))))
+
+(defun xygit-tests--log ()
+  "メッセージを新しい順に / で区切って返す。"
+  (substitute-string (substitute-string (xygit-tests--git "log" "--format=%B/") "\n+/" "/") "/\n" "/"))
+
+(deftest xygit-rebase-interactive ()
+  "並べ替え、書き直し、まとめ、混ぜ、捨てる。# の行も残り、選んだ前のコミットは変わらない"
+  (with-xygit-tests-repo (:keys '(#\i))
+    (dolist (n '("zero" "one" "two" "three" "four" "five"))
+      (xygit-tests--commit (concat n "\n\n#" n) (list n "x\n")))
+    (let ((zero (xygit-tests--git "rev-parse" "HEAD~5")) rows question)
+      (xygit-tests--plan-open " one")
+      (xygit-tests--plan '("five" ed::xygit-rebase-move-up)
+			 '("five" ed::xygit-rebase-reword "新しい五\n\n#5 を残す  \n\n")
+			 '("two" ed::xygit-rebase-squash)
+			 '("three" ed::xygit-rebase-fixup)
+			 '("four" ed::xygit-rebase-drop))
+      (setq rows (xygit-tests--plan-rows))
+      (with-fake-functions
+	  ((yes-or-no-p (fmt &rest args) (setq question (apply #'format nil fmt args)) t))
+	(ed::xygit-rebase-start))
+      (xygit-tests--wait)
+      (list rows (substitute-string question "  [0-9a-f]+ " "  HASH ") (xygit-tests--log)
+	    (string= zero (xygit-tests--git "rev-parse" "HEAD~2"))
+	    (xygit-tests--git "ls-files") (xygit-tests--git "status" "--short" "-b")
+	    ed::xygit-view (ed::xygit-rebase-buffer ed::xygit-repo)
+	    (file-exist-p (xygit-tests--path ".git/xygit-rebase"))
+	    (file-exist-p (xygit-tests--path ".git/rebase-merge")))))
+  => (("使う one" "まとめる two" "混ぜる three" "書き直す five  → 「新しい五」" "捨てる four")
+      "main をリベースしますか?
+
+2 個のコミットを作り直します。
+メッセージを書き直す: 1 個
+上のコミットに混ぜる: 2 個
+捨てる: 1 個
+
+  HASH four"
+      "新しい五
+
+#5 を残す/one
+
+#one
+
+two
+
+#two/zero
+
+#zero/" t "five
+one
+three
+two
+zero" "## main" :status nil nil nil))
+
+(deftest xygit-rebase-squash-message ()
+  "まとめたメッセージを直せる。組み合わせを変えると、使わずに作り直す"
+  (with-xygit-tests-repo (:keys '(#\i))
+    (dolist (n '("zero" "one" "two" "three"))
+      (xygit-tests--commit n (list n "x\n")))
+    (xygit-tests--plan-open " one")
+    (xygit-tests--plan '("two" ed::xygit-rebase-squash) '("two" ed::xygit-rebase-reword "まとめ"))
+    (let ((custom (xygit-tests--plan-rows)) added)
+      (xygit-tests--plan '("three" ed::xygit-rebase-squash))
+      (setq added (xygit-tests--plan-rows))
+      (xygit-tests--plan '("three" ed::xygit-rebase-pick))
+      (let ((back (equal custom (xygit-tests--plan-rows))))
+	(xygit-tests--plan '("three" ed::xygit-rebase-squash) '("three" ed::xygit-rebase-reword "全部"))
+	(ed::xygit-rebase-start)
+	(xygit-tests--wait)
+	(list custom added back (xygit-tests--log)))))
+  => (("使う one" "まとめる two  → 「まとめ」" "使う three")
+      ("使う one" "まとめる two" "まとめる three") t "全部/zero/"))
+
+(deftest xygit-rebase-from-root ()
+  "最初のコミットから直せる。送ってあるコミットなら、先に確認する"
+  (with-xygit-tests-repo (:keys '(#\i))
+    (xygit-tests--commit "one" '("a" "a\n"))
+    (xygit-tests--git "update-ref" "refs/remotes/origin/main" "HEAD")
+    (xygit-tests--commit "two" '("b" "b\n"))
+    (xygit-tests--plan-open " one")
+    (xygit-tests--plan '("one" ed::xygit-rebase-reword "first"))
+    (let ((asked nil))
+      (with-fake-functions
+	  ((yes-or-no-p (fmt &rest args) (push (apply #'format nil fmt args) asked) t))
+	(ed::xygit-rebase-start))
+      (xygit-tests--wait)
+      (list (length asked) (and (string-match "origin/main に送って" (second asked)) t) (xygit-tests--log))))
+  => (2 t "two/first/"))
+
+(deftest xygit-rebase-interactive-conflict ()
+  "競合したら、r r で続けると決めたメッセージになり、r s で飛ばしてもほかのメッセージは変わらない"
+  (with-xygit-tests-repo (:keys '(#\i #\r #\i #\s))
+    (flet ((try (resolve)
+	     (xygit-tests--plan-open " base")
+	     (xygit-tests--plan '("one" ed::xygit-rebase-drop) '("two" ed::xygit-rebase-reword "二\n\n#2"))
+	     (ed::xygit-rebase-start)
+	     (xygit-tests--wait)
+	     (let ((during (and (string-match "途中:     リベース" (xygit-tests--view)) t)))
+	       (when resolve
+		 (xygit-tests--write "a" "two\n")
+		 (xygit-tests--git "add" "a"))
+	       (ed::xygit-rebase-menu)
+	       (xygit-tests--wait)
+	       (list during (xygit-tests--log) (xygit-tests--operation)))))
+      (xygit-tests--commit "zero" '("z" "z\n"))
+      (xygit-tests--commit "base" '("a" "base\n"))
+      (xygit-tests--commit "one" '("a" "one\n"))
+      (xygit-tests--commit "two" '("a" "two\n"))
+      (let ((head (xygit-tests--git "rev-parse" "HEAD")))
+	(list (try t)
+	      (progn (xygit-tests--git "reset" "-q" "--hard" head)
+		     (try nil))))))
+  => ((t "二
+
+#2/base/zero/" nil) (t "base/zero/" nil)))
+
+(deftest xygit-rebase-interactive-refused ()
+  "始められないときは、何も変えない"
+  (with-xygit-tests-repo (:keys '(#\i #\i #\i #\- #\A #\i))
+    (dolist (n '("zero" "one" "two"))
+      (xygit-tests--commit n (list n "x\n")))
+    (xygit-tests--plan-open " one")
+    (let* ((head (xygit-tests--git "rev-parse" "HEAD"))
+	   (same (xygit-tests--error #'ed::xygit-rebase-start))
+	   (first (xygit-tests--error #'(lambda () (xygit-tests--plan '("one" ed::xygit-rebase-squash)))))
+	   (orphan (progn
+		     (xygit-tests--plan '("two" ed::xygit-rebase-fixup) '("two" ed::xygit-rebase-move-up))
+		     (xygit-tests--error #'ed::xygit-rebase-start)))
+	   (all (progn
+		  (xygit-tests--plan '("one" ed::xygit-rebase-drop) '("two" ed::xygit-rebase-drop))
+		  (xygit-tests--error #'ed::xygit-rebase-start)))
+	   (moved (progn
+		    (xygit-tests--plan '("two" ed::xygit-rebase-pick))
+		    (xygit-tests--git "commit" "-q" "--allow-empty" "-m" "new")
+		    (prog1 (xygit-tests--error #'ed::xygit-rebase-start)
+		      (xygit-tests--git "reset" "-q" "--soft" "HEAD~1"))))
+	   (dirty (progn
+		    (ed::xygit-rebase-close)
+		    (xygit-tests--write "one" "y\n")
+		    (xygit-tests--error #'(lambda () (xygit-tests--plan-open " one")))))
+	   (merge (progn
+		    (xygit-tests--git "checkout" "-q" "--" "one")
+		    (xygit-tests--git "checkout" "-q" "-b" "topic" "HEAD~1")
+		    (xygit-tests--commit "t" '("t" "t\n"))
+		    (xygit-tests--git "checkout" "-q" "main")
+		    (xygit-tests--git "merge" "-q" "--no-edit" "topic")
+		    (prog1 (xygit-tests--error #'(lambda () (xygit-tests--plan-open " one")))
+		      (xygit-tests--git "reset" "-q" "--hard" head)))))
+      (append (mapcar #'(lambda (text regexp) (and (string-match regexp text) t))
+		      (list same first orphan all moved dirty merge)
+		      '("変えたところがありません" "混ぜる先のコミットがありません" "混ぜる先のコミットがありません"
+			"すべてのコミットを捨てる" "ブランチが変わりました" "コミットしていない変更" "マージコミット"))
+	      ;; -A なら、しまってから始めて戻す
+	      (progn
+		(xygit-tests--write "one" "y\n")
+		(xygit-tests--plan-open " two")
+		(xygit-tests--plan '("two" ed::xygit-rebase-reword "2"))
+		(ed::xygit-rebase-start)
+		(xygit-tests--wait)
+		(list (xygit-tests--log) (xygit-tests--git "status" "--short"))))))
+  => (t t t t t t t "2/one/zero/" " M one"))
+
+(deftest xygit-rebase-screens ()
+  "RET で差分を開いて q で戻る。メッセージを書いている間は変えられず、中止すれば変わらない"
+  (with-xygit-tests-repo (:keys '(#\i))
+    (dolist (n '("zero" "one" "two"))
+      (xygit-tests--commit n (list n "x\n")))
+    (xygit-tests--plan-open " one")
+    (delete-other-windows)
+    (let ((plan (selected-buffer)))
+      (xygit-tests--goto "  two")
+      (ed::xygit-rebase-show-commit)
+      (let ((shown (and (string-match "^two$\\|two" (xygit-tests--view)) ed::xygit-view)))
+	(ed::xygit-quit)
+	(let ((back (eq (selected-buffer) plan)))
+	  (xygit-tests--plan '("two" ed::xygit-rebase-reword))
+	  (let* ((text (xygit-tests--view))
+		 (busy (save-excursion
+			 (set-buffer plan)
+			 (list (xygit-tests--error #'ed::xygit-rebase-drop)
+			       (xygit-tests--error #'ed::xygit-rebase-start)))))
+	    (insert "x")
+	    (ed::xygit-rebase-message-cancel)
+	    (let ((rows (xygit-tests--plan-rows)) (windows (count-windows)))
+	      (ed::xygit-rebase-close)
+	      (list shown back text
+		    (every #'(lambda (s) (string-match "書いている途中" s)) busy)
+		    rows windows ed::xygit-view (deleted-buffer-p plan))))))))
+  => (:commit t "two
+" t ("使う one" "使う two") 1 :status t))
+
+(deftest xygit-rebase-files-remote ()
+  "離れたリポジトリに todo とメッセージを書くスクリプトを、手元の sh で確かめる。前のものは消す"
+  (with-xygit-tests-repo ()
+    (let ((repo (ed::make-xygit-repo :kind :wsl :root *xygit-tests-dir*))
+	  (local (ed::make-xygit-repo :kind :local :root *xygit-tests-dir*)))
+      (with-fake-functions
+	  ((ed::xygit-repo-file-name (repo path) path)
+	   (ed::xygit-prefetch-output (repo script)
+	     (multiple-value-bind (code out)
+		 (ed::xygit-run local (list "-c" "alias.xs=!sh" "xs") (ed::xygit-encode script))
+	       (and (eql code 0) out))))
+	(flet ((files ()
+		 (mapcar #'(lambda (f)
+			     (cons (file-namestring f) (ed::xygit-decode (ed::xygit-read-bytes f))))
+			 (sort (directory (xygit-tests--path ".git/xygit-rebase") :absolute t) #'string<))))
+	  (ed::xygit-write-rebase-files repo '(("todo" . "old\n") ("abc" . "old\n")))
+	  (ed::xygit-write-rebase-files repo '(("todo" . "pick 1\n") ("def" . "件名\n\n#1 $x 'y'\n")))
+	  (let ((remote (files)))
+	    (ed::xygit-write-rebase-files (xygit-tests--repo) '(("todo" . "pick 2\n")))
+	    (list remote (files)))))))
+  => ((("def" . "件名
+
+#1 $x 'y'
+") ("todo" . "pick 1
+")) (("todo" . "pick 2
+"))))
+
 ;;; ファイルの過去の版
 
 (defun xygit-tests--blob ()
