@@ -11,12 +11,12 @@
 ("description" . "xyzzy 0.2.2.300 以降 (派生版) の拡張 xygit")
 ("packages"
  (("name" . "xygit")
-  ("version" . "1.0.2")
-  ("time" . 4007691005)
+  ("version" . "1.0.3")
+  ("time" . 4007786648)
   ("description" . "xyzzy で Git を操作する画面 (Emacs の Magit を参考にしたもの)")
   ("category" "Development")
   ("depends")
-  ("changes" . "書きかけのコミットメッセージの保存 (C-x C-s)、競合の解決 (e)、過去のコミットに変更を混ぜる機能 (c f)、blame (B)、まだ送っていないコミットを新しいブランチに移す機能 (b s)、リポジトリの作成 (I) とクローン (C)、メニューのオプション (-a など)、スタッシュの一覧 (z l)、.gitignore への追加 (i) などを追加。コミットの画面の RET は、今のファイルではなくその時点の版を開く (今のファイルは o)。ブランチの作成 (b c、b n) は、起点、名前の順に聞く。
+  ("changes" . "対話的なリベース (r i)、過去のコミットのメッセージの修正 (r w) とステージした変更を混ぜる修正 (c s)、コミットの画面での差分の表示 (C-c C-d) を追加。プッシュは、pushRemote と pushDefault の設定に従う。設定があれば、追跡先ではなく、そのリモートの同じ名前のブランチに送る。リベースの競合を解決して続けるとき、メッセージの # で始まる行が消えるのを直した。
 すべての変更: https://github.com/mtakemi/xyzzy-xygit/blob/main/CHANGELOG.md")
   ("notice" . "xyzzy 0.2.2.300 以降 (派生版) が必要です。
 https://github.com/mtakemi/xyzzy
