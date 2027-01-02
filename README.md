@@ -333,4 +333,4 @@ GPL-3.0-or-later です。全文は [LICENSE](LICENSE) にあります。
 
 ## 開発
 
-テストと公開の手順は、[DEVELOPMENT.md](https://github.com/mtakemi/xyzzy-xygit/blob/main/DEVELOPMENT.md) にあります。
+開発の流れ、テスト、公開の手順は、[DEVELOPMENT.md](https://github.com/mtakemi/xyzzy-xygit/blob/main/DEVELOPMENT.md) にあります。
