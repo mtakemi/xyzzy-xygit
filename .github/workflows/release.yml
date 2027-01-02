@@ -2,12 +2,16 @@
 # packages.l を作り、Release の下書きに付ける。どれにも、このワークフローで作ったことの証明
 # (artifact attestation) を付ける。下書きは、内容を確かめてから手で公開する。
 #
-# Actions の画面から手で実行すると (workflow_dispatch)、zip を作るところまでを試せる。
+# main への PR では、zip を作れることと、版の上げ忘れがないことだけを確かめる (Actions の画面
+# から手で実行したときも同じ)。同じ内容で 2 回動かないように、ブランチの push では動かさない。
+# main の保護で必須にしても、文書だけの PR が止まらないように、paths での絞り込みはしない。
 name: Release
 
 on:
   push:
     tags: ['v*']
+  pull_request:
+    branches: [main]
   workflow_dispatch:
 
 permissions: {}
@@ -46,7 +50,12 @@ jobs:
           if [ -f "$RUNNER_TEMP/previous.l" ]; then
             previous=(--previous "$RUNNER_TEMP/previous.l")
           fi
-          python3 .github/make-release.py --tag "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" "${previous[@]}"
+          # タグ以外では、packages.l の版からタグの名前を決める (PR の参照名は 7/merge など)
+          tag=()
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            tag=(--tag "$GITHUB_REF_NAME")
+          fi
+          python3 .github/make-release.py --repo "$GITHUB_REPOSITORY" "${tag[@]}" "${previous[@]}"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: packages

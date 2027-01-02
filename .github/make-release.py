@@ -3,13 +3,16 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """NetInstaller で配布する zip と、その SHA-256 を書いた packages.l を作る。
 
-    python3 .github/make-release.py --tag v1 --repo OWNER/REPO [--previous 前の packages.l]
+    python3 .github/make-release.py --repo OWNER/REPO [--tag v1.0.0] [--previous 前の packages.l]
 
 リポジトリの packages.l のパッケージごとに、install-files に書いたファイルを入れた
 NAME-VERSION.zip を dist/ に作る。zip の中では NAME/ のフォルダに入れるので、install-files
 には NAME/ を付けて書く (付けないものは、zip でもフォルダに入れない)。dist/packages.l は、
 packages.l に file、src、sha256 を加えたもの。zip は無圧縮で、日時は packages.l の time に
 する。ファイルの内容が同じなら、いつ作っても同じ zip (同じハッシュ) になる。
+
+タグは、packages.l の版の前に v を付けたもの。--tag を省くとそれを使い、違うものを指定すると
+エラーにする。
 """
 import argparse
 import datetime
@@ -114,16 +117,20 @@ def check_previous(app, digest, previous):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--tag", required=True)
+    parser.add_argument("--tag")
     parser.add_argument("--repo", required=True)
     parser.add_argument("--previous", type=pathlib.Path)
     args = parser.parse_args()
-    if not re.fullmatch(r"[A-Za-z0-9._-]+", args.tag) or not re.fullmatch(r"[\w.-]+/[\w.-]+", args.repo):
-        fail("tag か repo が正しくありません")
+    if not re.fullmatch(r"[\w.-]+/[\w.-]+", args.repo):
+        fail("repo が正しくありません")
     text = (ROOT / "packages.l").read_bytes().decode("utf-8")
     apps = packages(text)
     previous = packages(args.previous.read_bytes().decode("utf-8")) if args.previous else []
     check_listed(apps)
+    tag = args.tag if args.tag is not None else f"v{value(apps[0], 'version')}"
+    for app in apps:
+        if tag != f"v{value(app, 'version')}":
+            fail(f"タグ {tag} が、packages.l の {value(app, 'name')} の版 {value(app, 'version')} と違います")
     dist = ROOT / "dist"
     dist.mkdir(exist_ok=True)
     result = text
@@ -141,7 +148,7 @@ def main():
         end = app["time"][1]
         result = (result[:end]
                   + f'\n  ("file" . "{file}")'
-                  + f'\n  ("src" . "https://github.com/{args.repo}/releases/download/{args.tag}/{file}")'
+                  + f'\n  ("src" . "https://github.com/{args.repo}/releases/download/{tag}/{file}")'
                   + f'\n  ("sha256" . "{digest}")'
                   + result[end:])
         print(f"{digest}  {file}")
